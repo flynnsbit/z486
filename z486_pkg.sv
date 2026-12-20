@@ -27,7 +27,7 @@ localparam PF_U = 2;      // 0=supervisor, 1=user
 // the 4 MB SVGA linear framebuffer at 0F800000 (248 MB, where ao486 exposes
 // its DDR3 framebuffer and UniVBE finds the ET4000/W32 linear aperture).
 function automatic logic is_device_page(input logic [19:0] pfn);
-    is_device_page = (pfn[19:5] == 15'h5) || (pfn[19:10] == 10'h03E);
+    is_device_page = (pfn[19:5] == 15'h5) || (pfn[19:10] == 10'h03E) || (&pfn[19:18]);
 endfunction
 
 endpackage

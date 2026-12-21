@@ -24,10 +24,10 @@ localparam PF_W = 1;      // 0=read, 1=write
 localparam PF_U = 2;      // 0=supervisor, 1=user
 
 // Device (uncached, direct) physical pages: the VGA window A0000-BFFFF and
-// the 4 MB SVGA linear framebuffer at 0F800000 (248 MB, where ao486 exposes
-// its DDR3 framebuffer and UniVBE finds the ET4000/W32 linear aperture).
+// everything at/above 128 MB (0x08000000+, above max SDRAM — covers ET4000/W32
+// 0x0F800000, S3 VLB 0x73000000, S3 PCI/New MMIO 0xC0000000-0xFFFFFFFF, etc.).
 function automatic logic is_device_page(input logic [19:0] pfn);
-    is_device_page = (pfn[19:5] == 15'h5) || (pfn[19:10] == 10'h03E) || (&pfn[19:18]);
+    is_device_page = (pfn[19:5] == 15'h5) || (|pfn[19:15]);
 endfunction
 
 endpackage

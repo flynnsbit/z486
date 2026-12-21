@@ -503,9 +503,9 @@ assign vipt_resolve_data = vipt_aligned_data;
 assign vipt_resolve_hit = vipt_resolve_valid && cache_enable &&
                           !shared_resolve && !vipt_fwd_alias && !vipt_rw_hazard &&
                           // Device pages (z486_pkg::is_device_page): VGA window
-                          // A0000-BFFFF and the SVGA linear framebuffer 0F800000.
+                          // A0000-BFFFF and everything at/above 128 MB (0x08000000+).
                           (vipt_resolve_phys_addr[31:17] != 15'h5) &&
-                          (vipt_resolve_phys_addr[31:22] != 10'h03E) &&
+                          (~|vipt_resolve_phys_addr[31:27]) &&
                           (|vipt_hit_vec);
 // Fill straight from a direct-load probe miss: the probe's preread holds the
 // set's tags and PLRU and its translation is final, so the line is requested
@@ -515,7 +515,7 @@ assign vipt_resolve_hit = vipt_resolve_valid && cache_enable &&
 wire vipt_fill_start_now = vipt_resolve_valid && vipt_resolve_fill && cache_enable &&
                            !shared_resolve && !vipt_fwd_alias &&
                            (vipt_resolve_phys_addr[31:17] != 15'h5) &&
-                           (vipt_resolve_phys_addr[31:22] != 10'h03E) &&
+                           (~|vipt_resolve_phys_addr[31:27]) &&
                            !(|vipt_hit_vec) && !probe_in_fill_r &&
                            (state == S_IDLE) && ready_r && !cpu_valid;
 assign vipt_fill_start = vipt_fill_start_now;

@@ -118,7 +118,8 @@ wire io_no_dma_port = dcache_req_is_io && (
     (dcache_req_phys_addr[15:4] == 12'h03C) ||
     (dcache_req_phys_addr[15:4] == 12'h03D) ||
     (dcache_req_phys_addr[15:2] == 14'h007C) ||
-    (dcache_req_phys_addr[15:2] == 14'h005C)
+    (dcache_req_phys_addr[15:2] == 14'h005C) ||
+    ((|dcache_req_phys_addr[15:14]) && (dcache_req_phys_addr[9:2] == 8'hBA))
 );
 wire direct_req_ordered = dcache_req_is_vga_mem || io_no_dma_port || dcache_stores_drained;
 wire ext_direct_req = dcache_direct_req && direct_req_ordered &&

@@ -113,6 +113,7 @@ module tb_dhrystone;
         .cache_lookup_ready(cache_lookup_ready),
 `endif
         .single_step(1'b0),
+        .pause_req(1'b0),
         .dbg_CS(),
 `ifdef Z386S_CORE
         .dbg_EIP_cur(),

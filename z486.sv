@@ -435,13 +435,13 @@ module z486
     // CPU Throttle
     // =========================================================================
     wire throttle_hold;
-    wire exec_hold = throttle_hold | pause_req;
     cpu_throttle #(
         .CLOCK_RATE_MHZ(CLOCK_RATE_MHZ)
     ) u_throttle (
         .clk           (clk),
         .reset_n       (reset_n),
         .speed_sel     (cpu_speed_sel),
+        .pause_req     (pause_req),
         // Do not include m_valid_r: when throttle_hold stalls M->EX, m_valid_r stays high,
         // which would keep active_cycle asserted forever and prevent debt repayment (#84).
         .active_cycle  ((ex_state != EX_IDLE) && !halted),
@@ -4388,13 +4388,13 @@ module z486
         endcase
     end
 
-    wire chain_env_ok      = !ex_flush_v_r && !halted && !exec_hold && !single_step &&
+    wire chain_env_ok      = !ex_flush_v_r && !halted && !throttle_hold && !single_step &&
                              !EFLAGS[EFL_BIT_TF] && !inhibit_irq && !inhibit_tf && !nmi_pend_now &&
                              !(intr && EFLAGS[EFL_BIT_IF]) && !smc_pending_r && !smc_chain_guard && !smc_meip_guard &&
                              (!ex_pred_taken || br_rel_pred_hit) && !ex_need_cs_flush_r && !branched_this_insn &&
                              !(trap_armed && !inhibit_tf) && !dbg_data_trap_hit;
     wire idle_env_ok       = (ex_state == EX_IDLE) && !ex_flush_v_r && !halted &&
-                             !exec_hold && !(single_step && dbg_first_done) && !boundary_int;
+                             !throttle_hold && !(single_step && dbg_first_done) && !boundary_int;
     wire e_can_chain_m     = chain_ret_fire && ex_uop.uop_end && chain_env_ok &&
                              !cur_blocks_chain;
     wire ex_can_chain_d2   = e_can_chain_m;
@@ -4438,7 +4438,7 @@ module z486
                               (d2_vipt_ready && (ex_state == EX_RUN) && !e_vipt_ok &&
                                cur_is_only_st && !cur_is_latch_wb && !ex_has_sec_wr_r) ||
                               ((e_sec_wait_final || e_pri_sec_final) && (!iq_uses_vipt || d2_vipt_ready))) &&
-                             !ex_flush_v_r && !halted && !exec_hold && !boundary_int &&
+                             !ex_flush_v_r && !halted && !throttle_hold && !boundary_int &&
                              !smc_pending_r && !smc_chain_guard;
     wire ag_chain_e_ok     = !use_ms_cand_r && !iq_any_fault && !dr7_any_en_now &&
                              !single_step && !EFLAGS[EFL_BIT_TF] && !iq_agi_hazard;
@@ -5144,7 +5144,7 @@ module z486
                     end else if (ag_to_e_fire) begin
                         bp_chk_done_r  <= 1'b0;
                         bp_chk_lin_v_r <= 1'b0;
-                    end else if (!ex_flush_v_r && !halted && !exec_hold &&
+                    end else if (!ex_flush_v_r && !halted && !throttle_hold &&
                                  !(single_step && dbg_first_done) && !boundary_int &&
                                  !m_valid_r && iq_valid && bp_chk_req && !bp_chk_done_r) begin
                         if (!bp_chk_lin_v_r) begin

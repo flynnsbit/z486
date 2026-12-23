@@ -8,6 +8,7 @@ module cpu_throttle #(
     input  logic       clk,
     input  logic       reset_n,
     input  logic [2:0] speed_sel,
+    input  logic       pause_req,
     input  logic       active_cycle,
     output logic       hold,
     output logic       release_cycle,
@@ -47,6 +48,9 @@ always_ff @(posedge clk) begin
         speed_r   <= 3'd0;
         hold      <= 1'b0;
         release_r <= 1'b0;
+    end else if (pause_req) begin
+        hold      <= 1'b1;
+        release_r <= 1'b0;
     end else if (speed_sel != speed_r) begin
         debt      <= 16'd0;
         speed_r   <= speed_sel;
@@ -62,10 +66,16 @@ always_ff @(posedge clk) begin
         release_r <= debt_sum >= {1'b0, target} &&
                      debt_sum < target_twice;
     end else if (hold) begin
-        debt      <= debt_repaid;
-        hold      <= debt_repaid >= target;
-        release_r <= debt_repaid >= target &&
-                     {1'b0, debt_repaid} < target_twice;
+        if (debt < target) begin
+            debt      <= 16'd0;
+            hold      <= 1'b0;
+            release_r <= 1'b0;
+        end else begin
+            debt      <= debt_repaid;
+            hold      <= debt_repaid >= target;
+            release_r <= debt_repaid >= target &&
+                         {1'b0, debt_repaid} < target_twice;
+        end
     end
 end
 

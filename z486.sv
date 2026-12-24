@@ -54,8 +54,9 @@ module z486
     input              cache_off_req,
     input              x87_off_req,
 
-    // Debug / single-step test control
+    // Debug / single-step test control & OSD pause
     input              single_step,
+    input              pause_req,
 
     output     [15:0]  dbg_CS,
     output     [31:0]  dbg_EIP,
@@ -440,6 +441,7 @@ module z486
         .clk           (clk),
         .reset_n       (reset_n),
         .speed_sel     (cpu_speed_sel),
+        .pause_req     (pause_req),
         // Do not include m_valid_r: when throttle_hold stalls M->EX, m_valid_r stays high,
         // which would keep active_cycle asserted forever and prevent debt repayment (#84).
         .active_cycle  ((ex_state != EX_IDLE) && !halted),
@@ -1053,7 +1055,7 @@ module z486
     wire  [31:0] xmem_off, xmem_wdata;
     wire  [3:0]  xmem_bytes;
 
-    wire intr_unmasked_now = !single_step && ((nmi_pend_now && !nmi_blocked) || (intr && EFLAGS[EFL_BIT_IF] && !inhibit_irq));
+    wire intr_unmasked_now = !single_step && !pause_req && ((nmi_pend_now && !nmi_blocked) || (intr && EFLAGS[EFL_BIT_IF] && !inhibit_irq));
 
     z486_eu3_x87 #(
         .ENABLE_X87(ENABLE_X87)
@@ -4289,8 +4291,8 @@ module z486
         cand_dec.rel_pred_eq     = (cand_rel_tgt == iq_pred_tgt);
     end
 
-    wire boundary_nmi = !single_step && nmi_pend_now && !nmi_blocked;
-    wire boundary_irq = !single_step && intr && EFLAGS[EFL_BIT_IF] && !inhibit_irq;
+    wire boundary_nmi = !single_step && !pause_req && nmi_pend_now && !nmi_blocked;
+    wire boundary_irq = !single_step && !pause_req && intr && EFLAGS[EFL_BIT_IF] && !inhibit_irq;
     wire boundary_int = boundary_nmi || boundary_irq;
 
     // Stage-M VIPT finalization, hold-latch selection & E->M store-to-load forward/stall

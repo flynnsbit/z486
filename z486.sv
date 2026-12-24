@@ -3910,7 +3910,7 @@ module z486
     wire       e_str_ea_hazard    = !use_raw_gpr && (
                                     (ex_adv_esi_r && (iq_fast_amode != ADDR_ESI) && iq_addr_gpr_mask[6]) ||
                                     ((ex_adv_edi_r || sec_is_st_edi_w) && (iq_fast_amode != ADDR_EDI) && iq_addr_gpr_mask[7]) ||
-                                    (ex_esp_no_fwd && (iq_fast_amode != ADDR_STACK) && iq_addr_gpr_mask[4]) ||
+                                    (ex_esp_no_fwd && ((iq_fast_amode != ADDR_STACK) || iq_fast_is_pop_mem) && iq_addr_gpr_mask[4]) ||
                                     ((ex_uop.op == OP_FLAGS_CTL) && (ex_adv_esi_r || ex_adv_edi_r)));
 
     wire       m_modifies_esp     = m_r.dec.modifies_esp;
@@ -3918,7 +3918,7 @@ module z486
     wire [7:0] m_agi_gpr_mask     = !m_valid_r ? 8'd0
                                   : ((m_r.dec.wb_non_ptr_mask & ~(iq_can_ea_fwd ? m_r.ea_fwd_mask : 8'd0)) |
                                      {m_r.dec.adv_edi || ((m_r.uop.sec_op == SEC_ST_EDI) && (m_r.uop.mem_op != MEM_POP)), m_r.dec.adv_esi, 6'd0});
-    wire       m_str_ea_hazard    = m_valid_r && (m_esp_no_fwd && (iq_fast_amode != ADDR_STACK) && iq_addr_gpr_mask[4]);
+    wire       m_str_ea_hazard    = m_valid_r && (m_esp_no_fwd && ((iq_fast_amode != ADDR_STACK) || iq_fast_is_pop_mem) && iq_addr_gpr_mask[4]);
     wire       iq_agi_hazard      = (((e_agi_gpr_mask | m_agi_gpr_mask) & iq_addr_gpr_mask) != 8'd0) ||
                                     e_str_ea_hazard || m_str_ea_hazard;
 

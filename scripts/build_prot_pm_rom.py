@@ -2547,9 +2547,8 @@ def build_program() -> list[int]:
     a.bit_tst(R_T2, R_TSS_DHI, 22)  # db
     a.mask_sel(R_T3, R_TSS_SS)
     a.bor(R_T3, R_T3, R_TSS_CPL)
-    a.rd_sys(SYS_INFO, R_T5)
-    a.bbit0(R_T5, 0, "pseq_ss_rdy")
-    a.bbit1(R_T5, 1, "pseq_ss_rdy")
+    # TSS.SS0/1/2 is always a protected-mode descriptor (never real/V86), even when
+    # transitioning out of VM86 mode (EFLAGS.VM is still 1 until frame push completes).
     a.bbit0(R_TSS_DHI, 12, "pseq_ss_rdy")
     a.shri(R_T4, R_TSS_DHI, 10)
     a.andi(R_T4, R_T4, 3)

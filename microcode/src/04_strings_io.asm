@@ -62,16 +62,12 @@
 ; =============================================================================
 
 ms_cmpsb:
-    TMPA := MOV.ASZ(ESI)
-    T0 := MOV.8([TMPA])
-    CMP.8(T0, [ES:EDI], F_ARITH)
-    [EOM] ESI := ADD.ASZ(ESI, M_STRIDE)
+    T0 := MOV.8([ESI])
+    [EOM] CMP.8(T0, [ES:EDI], F_ARITH)
 
 ms_cmpsv:
-    TMPA := MOV.ASZ(ESI)
-    T0 := MOV.OPSZ([TMPA])
-    CMP.OPSZ(T0, [ES:EDI], F_ARITH)
-    [EOM] ESI := ADD.ASZ(ESI, M_STRIDE)
+    T0 := MOV.OPSZ([ESI])
+    [EOM] CMP.OPSZ(T0, [ES:EDI], F_ARITH)
 
 ms_in_al_ib_pm:
     SYS_OP.8(M_IMM, SYS_IO_PERM_CHK)
@@ -179,20 +175,18 @@ ms_rep_cmps:
     U_JCC.ECX_NZ(ms_rep_cmps_loop)
     [EOM] NOP()
 ms_rep_cmps_loop:
-    TMPA := MOV.ASZ(ESI)
-    T0 := MOV.MAR([TMPA])
-    CMP.MAR(T0, [ES:EDI], F_ARITH, SEC_DEC_ECX)
-    ESI := ADD.ASZ(ESI, M_STRIDE) -> JCC.REP_STOP(ms_rep_done)
-    U_JCC.IRQ_PEND(ms_rep_yield_irq)
-    .goto ms_rep_cmps_loop
+    T0 := MOV.MAR([ESI])
+    CMP.MAR(T0, [ES:EDI], F_ARITH, SEC_DEC_ECX) -> JCC.REPZ_CONT(ms_rep_cmps_loop)
+    U_JCC.REP_STOP(ms_rep_done)
+    .goto ms_rep_yield_irq
 
 ms_rep_scas:
     U_JCC.ECX_NZ(ms_rep_scas_loop)
     [EOM] NOP()
 ms_rep_scas_loop:
-    CMP.MAR(EAX, [ES:EDI], F_ARITH, SEC_DEC_ECX) -> JCC.REP_STOP(ms_rep_done)
-    U_JCC.IRQ_PEND(ms_rep_yield_irq)
-    .goto ms_rep_scas_loop
+    CMP.MAR(EAX, [ES:EDI], F_ARITH, SEC_DEC_ECX) -> JCC.REPZ_CONT(ms_rep_scas_loop)
+    U_JCC.REP_STOP(ms_rep_done)
+    .goto ms_rep_yield_irq
 
 ms_rep_ins:
     U_JCC.ECX_Z(ms_rep_done)

@@ -95,14 +95,13 @@
 
 ; PUSHA / PUSHAD: pre-probe top slot & write bottom slot first for two-page fault safety
 ms_pusha:
-    T0 := MOV.SASZ(ESP)
-    TMPA := SUB.SASZ(T0, M_OPSZ)
-    PROBE_W.OPSZ([SS:TMPA])
+    TMPA := SUB.SASZ(ESP, M_OPSZ)
     T0 := ADD.32(M_OPSZ, M_OPSZ)
     T0 := ADD.32(T0, T0)
     T0 := ADD.32(T0, T0)
-    TMPA := SUB.SASZ(ESP, T0)
-    T2 := MOV.SASZ(TMPA)
+    PROBE_W.OPSZ([SS:TMPA])
+    T0 := SUB.SASZ(ESP, T0)
+    TMPA := MOV.SASZ(T0)
     [SS:TMPA] := MOV.OPSZ(EDI, SEC_TMPA_STEP)
     [SS:TMPA] := MOV.OPSZ(ESI, SEC_TMPA_STEP)
     [SS:TMPA] := MOV.OPSZ(EBP, SEC_TMPA_STEP)
@@ -111,7 +110,7 @@ ms_pusha:
     [SS:TMPA] := MOV.OPSZ(EDX, SEC_TMPA_STEP)
     [SS:TMPA] := MOV.OPSZ(ECX, SEC_TMPA_STEP)
     [SS:TMPA] := MOV.OPSZ(EAX)
-    [EOM] ESP := MOV.SASZ(T2)
+    [EOM] ESP := MOV.SASZ(T0)
 
 ; POPA / POPAD: read top slot (EAX -> T0) and bottom slot (EDI) first so any fault
 ; fires before architectural GPRs change; popped ESP slot is discarded on 486.

@@ -1,9 +1,9 @@
-# z486 Microcode Language Reference
+# z486x Microcode Language Reference
 
 `microcode/` defines the clean-room symbolic microcode language and
-80-bit horizontal CISC-uop encoding shared identically by `z486` and
-`z486` RTL. Its syntax borrows the functional assignment style of `z86`,
-adapted to `z486`'s fused load-op / RMW / secondary-store CISC-uop pipeline.
+80-bit horizontal CISC-uop encoding used by z486 RTL and its reference
+simulator. Its syntax borrows the functional assignment style of `z86`,
+adapted to `z486x`'s fused load-op / RMW / secondary-store CISC-uop pipeline.
 
 ## Statement Form
 

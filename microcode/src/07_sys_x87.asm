@@ -86,11 +86,18 @@
 @inst esc_db_fld80   op=DB/5 modrm=mem -> ms_x87_m80
 @inst esc_db_fstp80  op=DB/7 modrm=mem -> ms_x87_stp80
 
-@inst esc_dc_mem     op=DC/0..7 modrm=mem -> ms_x87_m64
+@inst esc_dc_mem     op=DC/0..7 modrm=mem
+    [X87] X87_DISPATCH.64([EA], X87_CMD)
 
-@inst esc_dd_fld64   op=DD/0 modrm=mem -> ms_x87_m64
-@inst esc_dd_fst64   op=DD/2 modrm=mem -> ms_x87_st64
-@inst esc_dd_fstp64  op=DD/3 modrm=mem -> ms_x87_stp64
+@inst esc_dd_fld64   op=DD/0 modrm=mem
+    [X87] X87_DISPATCH.64([EA], X87_CMD)
+
+@inst esc_dd_fst64   op=DD/2 modrm=mem
+    [X87] [EA] := X87_DISPATCH.64(X87_ST32)
+
+@inst esc_dd_fstp64  op=DD/3 modrm=mem
+    [X87] [EA] := X87_DISPATCH.64(X87_ST32)
+
 @inst esc_dd_frstor  op=DD/4 modrm=mem -> ms_x87_env_load
 @inst esc_dd_fnsave  op=DD/6 modrm=mem -> ms_x87_env_save
 
@@ -110,9 +117,12 @@
     [X87] [EA] := X87_DISPATCH.16(X87_ST32)
 
 @inst esc_df_fbld80  op=DF/4 modrm=mem -> ms_x87_m80
-@inst esc_df_fild64  op=DF/5 modrm=mem -> ms_x87_m64
+@inst esc_df_fild64  op=DF/5 modrm=mem
+    [X87] X87_DISPATCH.64([EA], X87_CMD)
+
 @inst esc_df_fbstp80 op=DF/6 modrm=mem -> ms_x87_stp80
-@inst esc_df_fistp64 op=DF/7 modrm=mem -> ms_x87_stp64
+@inst esc_df_fistp64 op=DF/7 modrm=mem
+    [X87] [EA] := X87_DISPATCH.64(X87_ST32)
 
 ; =============================================================================
 ; MSROM Multi-Dword x87 Memory Transfer Routines

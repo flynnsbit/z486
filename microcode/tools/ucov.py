@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Microcode execution coverage analyzer for z486 (`manifest.json` + `.ucov` dumps).
+Microcode execution coverage analyzer for z486x (`manifest.json` + `.ucov` dumps).
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--manifest", type=Path, required=True)
     ap.add_argument("cov_files", type=Path, nargs="+",
-                    help="JSON coverage dumps written by z486_sim (+ucov_out=...)")
+                    help="JSON coverage dumps written by z486x_sim (+ucov_out=...)")
     ap.add_argument("--strict-labels", action="store_true",
                     help="Fail if any MSROM label has 0 hits")
     args = ap.parse_args()

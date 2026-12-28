@@ -147,4 +147,81 @@ typedef enum logic [2:0] {
     AUTH_INTA    = 3'd5
 } z486_auth_kind_t;
 
+// Shared Segment Limit, Access Rights & #AC Helper (1-LUT 3:2 CSA + 4-bit expand-down bound check: 0 33b end_off adder!)
+function automatic void check_segment_access(
+    input  logic        seg_lin,
+    input  logic [2:0]  seg_idx,
+    input  logic [13:0] s_sel_hi,
+    input  logic [15:0] s_flags,
+    input  logic [31:0] lim,
+    input  logic [1:0]  lin_lo2,
+    input  logic [31:0] off,
+    input  logic [3:0]  bytes,
+    input  logic        is_wr,
+    input  logic        sup,
+    input  logic        is_pe,
+    input  logic        is_vm,
+    input  logic [1:0]  cur_cpl,
+    input  logic        am_en,
+    input  logic        efl_ac_dummy,
+    output logic        fault_o,
+    output logic [7:0]  vec_o,
+    output logic        has_err_o,
+    output logic [15:0] err_o
+);
+    logic [7:0]  fvec;
+    logic [3:0]  stype, seg_bm1, seg_d_lo4;
+    logic        is_code, exp_dn, pm_chk, seg_ovf4, seg_gt_max;
+    logic        f_null, f_np, f_rw, f_lim, f_ac;
+    logic [33:0] csa_seg_a, csa_seg_b, csa_seg_d, csa_seg_s, csa_seg_cy, lim_sub34;
+    begin
+        fault_o   = 1'b0;
+        vec_o     = 8'd13;
+        has_err_o = 1'b1;
+        err_o     = 16'd0;
+
+        if (!seg_lin) begin
+            fvec       = (seg_idx == ZSEG_SS) ? 8'd12 : 8'd13;
+            stype      = s_flags[15:12];
+            is_code    = stype[3];
+            pm_chk     = is_pe && !is_vm;
+            exp_dn     = pm_chk && s_flags[11] && (stype[3:2] == 2'b01);
+            seg_bm1    = (bytes == 4'd0) ? 4'd0 : (bytes - 4'd1);
+            seg_ovf4   = ({1'b0, off[3:0]} + {1'b0, seg_bm1}) > 5'h0F;
+            seg_gt_max = s_flags[7] ? ((off[31:4] == 28'hFFF_FFFF) && seg_ovf4)
+                                    : ((off[31:16] != 16'd0) || ((off[15:4] == 12'hFFF) && seg_ovf4));
+            seg_d_lo4  = 4'(4'd2 - bytes);
+            csa_seg_a  = {2'b00, lim};
+            csa_seg_b  = {2'b11, ~off};
+            csa_seg_d  = {{30{bytes > 4'd2}}, seg_d_lo4};
+            csa_seg_s  = csa_seg_a ^ csa_seg_b ^ csa_seg_d;
+            csa_seg_cy = ((csa_seg_a & csa_seg_b) | ((csa_seg_a | csa_seg_b) & csa_seg_d)) << 1;
+            lim_sub34  = csa_seg_s + csa_seg_cy;
+
+            f_null = pm_chk && (s_sel_hi == 14'd0);
+            f_np   = pm_chk && !s_flags[8];
+            f_rw   = pm_chk && ((is_wr && (is_code || !stype[1])) ||
+                                (!is_wr && is_code && !stype[1]));
+            f_lim  = exp_dn ? ((off <= lim) || seg_gt_max)
+                            : lim_sub34[33];
+            f_ac   = !sup && am_en && efl_ac_dummy && (cur_cpl == 2'd3) &&
+                     ((bytes == 4'd2 && lin_lo2[0]) ||
+                      (bytes == 4'd4 && (lin_lo2 != 2'd0)) ||
+                      (bytes >= 4'd8 && (lin_lo2 != 2'd0)));
+
+            fault_o = f_null || f_np || f_rw || f_lim || f_ac;
+            if (f_null) begin
+                vec_o = fvec; err_o = 16'd0;
+            end else if (f_np) begin
+                vec_o = (seg_idx == ZSEG_SS) ? 8'd12 : 8'd11;
+                err_o = {s_sel_hi, 2'b00};
+            end else if (f_rw || f_lim) begin
+                vec_o = fvec; err_o = 16'd0;
+            end else if (f_ac) begin
+                vec_o = 8'd17; err_o = 16'd0;
+            end
+        end
+    end
+endfunction
+
 `endif // Z486_TYPES_SVH

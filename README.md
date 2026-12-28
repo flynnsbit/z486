@@ -18,7 +18,7 @@ This repository maintains two branches:
   80386 microcode ROM and dual-path hardwired/microcode split with a single
   open-source 80-bit horizontal micro-op ISA (`microcode/`) running on an
   8-stage `F → D1 → D2 → A1 → A2 → M → E → W` in-order scalar pipeline
-  (similar in spirit to the Cyrix 5x86 and AMD Geode GX/LX).
+  (similar in spirit to the AMD Geode GX/LX).
 * **`1.x` (legacy 386-ROM architecture, frozen):** Preserves the earlier
   z486 design (through release `20261025`) built around the extracted Intel
   80386 microcode ROM (`ucode_base.hex`) paired with hardwired common-instruction
@@ -27,8 +27,8 @@ This repository maintains two branches:
 ## Design
 
 Every x86 instruction flows through a single 8-stage in-order scalar pipeline
-(`F → D1 → D2 → A1 → A2 → M → E → W`), structurally similar to the Cyrix 5x86 /
-AMD Geode GX/LX class of deeply pipelined single-issue x86 cores:
+(`F → D1 → D2 → A1 → A2 → M → E → W`), structurally similar to the AMD Geode
+GX/LX class of deeply pipelined single-issue x86 cores:
 
 ![z486 8-stage unified pipeline](docs/pipeline.svg)
 

@@ -20,3 +20,4 @@ __pycache__/
 tests/ucode*.hex
 tests/dispatch_*.hex
 tests/pla_*.hex
+tests/x87_fpu_*.hex

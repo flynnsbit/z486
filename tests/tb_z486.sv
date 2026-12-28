@@ -39,6 +39,7 @@ module tb_z486 #(
         .burstcount        (burstcount),
         .line_read         (),
         .din               (din),
+        .mem_din           (din),
         .line_din          (128'd0),
         .dout              (dout),
         .valid             (valid),
@@ -91,12 +92,12 @@ module tb_z486 #(
     int ram_addrs [0:1023];
     int ram_cnt = 0;
 
-    // Memory model with same-cycle ready/valid accept + wrapping 4-dword line reads
+    // Memory model with same-cycle ready/valid accept + wrapping 16B/64B line reads
     reg        read_active = 1'b0;
     reg [31:0] read_base = 32'd0;
     reg [7:0]  read_remaining = 8'd0;
     reg [7:0]  read_index = 8'd0;
-    reg        read_line = 1'b0;
+    reg  [1:0] read_line = 2'd0; // 0=linear, 1=16B wrap, 2=64B wrap
 
     always_comb begin
         ready = 1'b0;
@@ -111,10 +112,12 @@ module tb_z486 #(
             read_active    <= 1'b0;
             read_remaining <= 8'd0;
             read_index     <= 8'd0;
-            read_line      <= 1'b0;
+            read_line      <= 2'd0;
         end else if (read_active) begin
             logic [31:0] word_addr;
-            if (read_line)
+            if (read_line == 2'd2)
+                word_addr = {read_base[31:6], (read_base[5:2] + read_index[3:0]), 2'b00};
+            else if (read_line == 2'd1)
                 word_addr = {read_base[31:4], (read_base[3:2] + read_index[1:0]), 2'b00};
             else
                 word_addr = read_base + {read_index[5:0], 2'b00};
@@ -128,7 +131,7 @@ module tb_z486 #(
                 read_active    <= 1'b0;
                 read_remaining <= 8'd0;
                 read_index     <= 8'd0;
-                read_line      <= 1'b0;
+                read_line      <= 2'd0;
             end else begin
                 read_remaining <= read_remaining - 8'd1;
                 read_index     <= read_index + 8'd1;
@@ -147,7 +150,7 @@ module tb_z486 #(
                     read_base      <= byte_addr;
                     read_remaining <= beats;
                     read_index     <= 8'd0;
-                    read_line      <= (beats == 8'd4);
+                    read_line      <= (beats == 8'd16) ? 2'd2 : (beats == 8'd4) ? 2'd1 : 2'd0;
                 end
             end else if (!io && byte_addr < MEM_SIZE - 3) begin
                 if (be[0]) mem[byte_addr+0] <= dout[7:0];
@@ -348,6 +351,9 @@ module tb_z486 #(
             dut.CR3 = cr3_arg[31:0];
             dut.gpr[0] = eax_arg[31:0];
             dut.gpr[1] = ecx_arg[31:0];
+            dut.ecx_neg5_r  = 5'd0 - ecx_arg[4:0];
+            dut.ecx_lo5_z_r = (ecx_arg[4:0] == 5'd0);
+            dut.ecx_lo5_1_r = (ecx_arg[4:0] == 5'd1);
             dut.gpr[2] = edx_arg[31:0];
             dut.gpr[3] = ebx_arg[31:0];
             dut.gpr[4] = esp_arg[31:0];
@@ -370,8 +376,6 @@ module tb_z486 #(
             dut.idtr_limit = idt_limit_arg[15:0];
             dut.prefetch_inst.pf_eip = ip_arg[31:0];
             dut.prefetch_inst.d1_eip = ip_arg[31:0];
-            dut.prefetch_inst.rd_ptr = {1'b0, s_cs.base[3:0] + ip_arg[3:0]};
-            dut.prefetch_inst.wr_ptr = {1'b0, s_cs.base[3:0] + ip_arg[3:0]};
         end
 
         forever begin

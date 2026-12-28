@@ -90,6 +90,7 @@ module tb_protected_mode #(
         .burstcount        (burstcount),
         .line_read         (),
         .din               (din),
+        .mem_din           (din),
         .line_din          (128'd0),
         .dout              (dout),
         .valid             (valid),
@@ -146,27 +147,24 @@ module tb_protected_mode #(
     generate
         if (ENABLE_X87) begin : gen_snapshot_x87_init
             always @(load_snapshot_x87_state) begin
-                dut.x87.gen_x87.control.control_word    = x87_control_arg;
-                dut.x87.gen_x87.control.status_flags    = x87_status_arg;
-                dut.x87.gen_x87.control.top             = x87_top_arg;
-                dut.x87.gen_x87.control.tag_word        = x87_tag_arg;
-                for (int r = 0; r < 8; r++) dut.x87.gen_x87.control.rmap[r] = 3'(r);
-                dut.x87.gen_x87.control.stack_mem_a[0] = x87_fpr_arg[0];
-                dut.x87.gen_x87.control.stack_mem_a[1] = x87_fpr_arg[1];
-                dut.x87.gen_x87.control.stack_mem_a[2] = x87_fpr_arg[2];
-                dut.x87.gen_x87.control.stack_mem_a[3] = x87_fpr_arg[3];
-                dut.x87.gen_x87.control.stack_mem_a[4] = x87_fpr_arg[4];
-                dut.x87.gen_x87.control.stack_mem_a[5] = x87_fpr_arg[5];
-                dut.x87.gen_x87.control.stack_mem_a[6] = x87_fpr_arg[6];
-                dut.x87.gen_x87.control.stack_mem_a[7] = x87_fpr_arg[7];
-                dut.x87.gen_x87.control.stack_mem_b[0] = x87_fpr_arg[0];
-                dut.x87.gen_x87.control.stack_mem_b[1] = x87_fpr_arg[1];
-                dut.x87.gen_x87.control.stack_mem_b[2] = x87_fpr_arg[2];
-                dut.x87.gen_x87.control.stack_mem_b[3] = x87_fpr_arg[3];
-                dut.x87.gen_x87.control.stack_mem_b[4] = x87_fpr_arg[4];
-                dut.x87.gen_x87.control.stack_mem_b[5] = x87_fpr_arg[5];
-                dut.x87.gen_x87.control.stack_mem_b[6] = x87_fpr_arg[6];
-                dut.x87.gen_x87.control.stack_mem_b[7] = x87_fpr_arg[7];
+                dut.x87.gen_x87.control.cw_r       = x87_control_arg;
+                dut.x87.gen_x87.control.sw_flags_r = {x87_status_arg[15:14], 3'd0, x87_status_arg[10:0]};
+                dut.x87.gen_x87.control.top_r      = x87_top_arg;
+                dut.x87.gen_x87.control.tw_ovr_v_r = 8'h00;
+                for (int r = 0; r < 8; r++) begin
+                    logic [1:0] tw2;
+                    logic [3:0] tg4;
+                    logic [2:0] arch_s;
+                    arch_s = x87_top_arg + r[2:0];
+                    tw2 = x87_tag_arg[r*2 +: 2];
+                    tg4 = x87_fpu_pkg::tag4_from_80(x87_fpr_arg[r]);
+                    dut.x87.gen_x87.control.rmap_rel_r[r]  = arch_s;
+                    dut.x87.gen_x87.control.empty_rel_r[r] = (x87_tag_arg[arch_s*2 +: 2] == 2'b11);
+                    dut.x87.gen_x87.control.stag_r[r]      = tg4;
+                    dut.x87.gen_x87.control.tw_ovr_r[r]    = tw2;
+                    dut.x87.gen_x87.control.ram_a[r]       = {tg4, x87_fpr_arg[r]};
+                    dut.x87.gen_x87.control.ram_b[r]       = {tg4, x87_fpr_arg[r]};
+                end
             end
         end
     endgenerate
@@ -202,7 +200,7 @@ module tb_protected_mode #(
     reg [7:0]  rd_remaining = 8'd0;
     reg [7:0]  rd_index = 8'd0;
     reg        rd_io_pending = 1'b0;
-    reg        rd_line = 1'b0;
+    reg  [1:0] rd_line = 2'd0; // 0=linear, 1=16B wrap, 2=64B wrap
     wire       rd_busy = (rd_wait_count != 0) || (rd_remaining != 0) || inta_resp_pending;
 
     always @(posedge clk) begin
@@ -217,7 +215,9 @@ module tb_protected_mode #(
             rd_wait_count <= rd_wait_count - 1;
         end else if (rd_remaining != 8'd0) begin
             logic [31:0] ba;
-            ba = rd_line
+            ba = (rd_line == 2'd2)
+                ? {rd_byte_addr[31:6], rd_byte_addr[5:2] + rd_index[3:0], 2'b00}
+                : (rd_line == 2'd1)
                 ? {rd_byte_addr[31:4], rd_byte_addr[3:2] + rd_index[1:0], 2'b00}
                 : rd_byte_addr + {22'd0, rd_index, 2'b00};
             if (ba >= MEM_SIZE) ba = ba & (MEM_SIZE - 1);
@@ -249,7 +249,7 @@ module tb_protected_mode #(
                 logic [7:0] bl;
                 bl = io ? 8'd1 : ((burstcount == 8'd0) ? 8'd1 : burstcount);
                 rd_byte_addr  <= {addr, 2'b00};
-                rd_line       <= !io && (bl == 8'd4);
+                rd_line       <= io ? 2'd0 : (bl == 8'd16) ? 2'd2 : (bl == 8'd4) ? 2'd1 : 2'd0;
                 rd_index      <= (mem_latency <= 1) ? 8'd1 : 8'd0;
                 rd_wait_count <= (mem_latency <= 1) ? mem_beat_gap : (mem_latency - 1);
                 rd_io_pending <= io;
@@ -522,14 +522,21 @@ module tb_protected_mode #(
             dut.EIP             = eip_arg;
             dut.prefetch_inst.pf_eip = eip_arg;
             dut.prefetch_inst.d1_eip = eip_arg;
-            dut.prefetch_inst.rd_ptr = {1'b0, dut.segs[ZSEG_CS].base[3:0] + eip_arg[3:0]};
-            dut.prefetch_inst.wr_ptr = {1'b0, dut.segs[ZSEG_CS].base[3:0] + eip_arg[3:0]};
             dut.gpr[0] = init_eax; dut.gpr[1] = init_ecx; dut.gpr[2] = init_edx; dut.gpr[3] = init_ebx;
+            dut.ecx_neg5_r  = 5'd0 - init_ecx[4:0];
+            dut.ecx_lo5_z_r = (init_ecx[4:0] == 5'd0);
+            dut.ecx_lo5_1_r = (init_ecx[4:0] == 5'd1);
             dut.gpr[4] = init_esp; dut.gpr[5] = init_ebp; dut.gpr[6] = init_esi; dut.gpr[7] = init_edi;
             dut.EFLAGS = (init_eflags & ~32'h0000_8028) | 32'h0000_0002;
             dut.CR0    = cr0_arg | 32'h0000_0010;
             dut.CR2    = cr2_arg;
             dut.CR3    = cr3_arg;
+            dut.cs_limit_max_r   = cs_f_eff[6] && (cs_limit[19:0] == 20'hFFFFF);
+            dut.cs_limit_ge64k_r = cs_f_eff[6] || (&cs_limit[15:0]);
+            dut.cs_limit_r       = cs_f_eff[6] ? {cs_limit[19:0], 12'hFFF} : {12'h000, cs_limit[19:0]};
+            dut.cs32_now_r       = cs_f_eff[7] && !(dut.CR0[0] && dut.EFLAGS[17]);
+            dut.pe_novm_r        = dut.CR0[0] && !dut.EFLAGS[17];
+            dut.pm_not_cpl0_r    = dut.CR0[0] && ((dut.cpl != 2'd0) || dut.EFLAGS[17]);
         end
         if (snapshot_mode) -> load_snapshot_x87_state;
 
@@ -545,10 +552,15 @@ module tb_protected_mode #(
                 #50; $finish;
             end
 
-            if (dut.i_issue) instruction_count <= instruction_count + 1;
+            if ((dut.i_issue && !dut.e_squash_w) || dut.w_fused_v_r)
+                instruction_count <= instruction_count +
+                    ((dut.i_issue && !dut.e_squash_w) ? 64'd1 : 64'd0) +
+                    (dut.w_fused_v_r ? 64'd1 : 64'd0);
             if (dut.ret_fire) uop_count <= uop_count + 1;
 
-            if (stop_eip_valid && dut.i_issue && (dut.CS == stop_cs[15:0]) && (dut.macro_eip == stop_eip)) begin
+            if (stop_eip_valid && (dut.CS == stop_cs[15:0]) &&
+                ((dut.i_issue && !dut.e_squash_w && (dut.macro_eip == stop_eip)) ||
+                 (dut.w_fused_v_r && (dut.w_fused_jcc_eip_r == stop_eip)))) begin
                 if ((stop_match_count + 1) < stop_occurrence) begin
                     stop_match_count <= stop_match_count + 1;
                 end else begin
@@ -580,6 +592,14 @@ module tb_protected_mode #(
                                 if (dut.memory_inst.cache_unit_inst.dcache_inst.w_be_r[b])
                                     pend[{dut.memory_inst.cache_unit_inst.dcache_inst.w_addr_r[31:2], 2'b00} + b] =
                                         dut.memory_inst.cache_unit_inst.dcache_inst.w_data_r[8*b +: 8];
+                        // 4. Stage-W fast-store commit buffer in z486 (draining into l1_cache on this edge)
+                        if (dut.ws_valid_r && !dut.ws_prot_or_mmio_r) begin
+                            logic [31:0] ws_sh;
+                            ws_sh = dut.ws_data_r << {dut.ws_phys_r[1:0], 3'b000};
+                            for (int b = 0; b < 4; b++)
+                                if (dut.ws_be_r[b])
+                                    pend[{dut.ws_phys_r[31:2], 2'b00} + b] = ws_sh[8*b +: 8];
+                        end
                     end
                     for (int r = 0; r < checksum_count; r++) begin
                         checksum[r] = 64'hcbf29ce484222325;
@@ -616,10 +636,10 @@ module tb_protected_mode #(
                     else if (!dut.iq_valid) prof_idle_no_iq <= prof_idle_no_iq + 1;
                 end
                 if (dut.ret_fire && dut.ex_uop.uop_end) begin
-                    if (dut.ex_can_chain_d2 && dut.iq_valid) prof_chain_ok <= prof_chain_ok + 1;
+                    if (dut.ex_can_chain_d2 && dut.m_live_w) prof_chain_ok <= prof_chain_ok + 1;
                     else if (dut.ret_need_fl) prof_nochain_fl <= prof_nochain_fl + 1;
-                    else if (!dut.iq_valid) prof_nochain_no_iq <= prof_nochain_no_iq + 1;
-                    else if (dut.iq_agi_hazard) prof_nochain_agi <= prof_nochain_agi + 1;
+                    else if (!dut.m_live_w && !dut.a1_live_w && !dut.iq_valid) prof_nochain_no_iq <= prof_nochain_no_iq + 1;
+                    else if (dut.iq_a1_ea_haz || dut.a2_agi_hazard) prof_nochain_agi <= prof_nochain_agi + 1;
                     else begin
                         prof_nochain_other <= prof_nochain_other + 1;
                         if (!dut.chain_ret_fire) prof_nochain_noret <= prof_nochain_noret + 1;
@@ -629,7 +649,6 @@ module tb_protected_mode #(
                 end
                 if (dut.ex_state == 2) begin
                     if (dut.x87_need_pre && !dut.x87_pre_ready) prof_run_x87_hold <= prof_run_x87_hold + 1;
-                    else if (dut.ex_replay_vipt) prof_run_replay <= prof_run_replay + 1;
                 end
                 if (dut.ex_state == 5) begin
                     if (dut.cur_is_pure_load) prof_core_pure_ld <= prof_core_pure_ld + 1;

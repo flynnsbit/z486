@@ -34,6 +34,7 @@ module tb_test386;
         .burstcount        (burstcount),
         .line_read         (),
         .din               (din),
+        .mem_din           (din),
         .line_din          (128'd0),
         .dout              (dout),
         .valid             (valid),
@@ -90,7 +91,7 @@ module tb_test386;
     reg [7:0]  rd_index = 8'd0;
     reg [31:0] rd_byte_addr = 32'd0;
     reg        rd_io_pending = 1'b0;
-    reg        rd_line = 1'b0;
+    reg  [1:0] rd_line = 2'd0; // 0=linear, 1=16B wrap, 2=64B wrap
 
     always @(posedge clk) begin
         ready      <= 1'b0;
@@ -99,7 +100,9 @@ module tb_test386;
 
         if (rd_remaining != 8'd0) begin
             logic [31:0] ba;
-            ba = rd_line
+            ba = (rd_line == 2'd2)
+                ? {rd_byte_addr[31:6], rd_byte_addr[5:2] + rd_index[3:0], 2'b00}
+                : (rd_line == 2'd1)
                 ? {rd_byte_addr[31:4], rd_byte_addr[3:2] + rd_index[1:0], 2'b00}
                 : rd_byte_addr + {22'd0, rd_index, 2'b00};
             if (ba >= MEM_SIZE) ba = ba & (MEM_SIZE - 1);
@@ -116,7 +119,7 @@ module tb_test386;
                 rd_index      <= 8'd0;
                 rd_remaining  <= io ? 8'd1 : ((burstcount == 8'd0) ? 8'd1 : burstcount);
                 rd_io_pending <= io;
-                rd_line       <= !io && (burstcount == 8'd4);
+                rd_line       <= io ? 2'd0 : (burstcount == 8'd16) ? 2'd2 : (burstcount == 8'd4) ? 2'd1 : 2'd0;
             end else if (io) begin
                 logic [15:0] port;
                 port = {addr[15:2], 2'b00};

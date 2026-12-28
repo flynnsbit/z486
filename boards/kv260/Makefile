@@ -49,8 +49,9 @@ sim-prepare:
 	od -An -v -t x4 $(SIM_DIR)/boards/firmware/blink.bin | \
 		tr -s ' ' '\n' | sed '/^$$/d' > $(SIM_DIR)/boards/firmware/blink.hex
 	test "$$(wc -l < $(SIM_DIR)/boards/firmware/blink.hex)" = 16384
-	cp $(CPU_DIR)/ucode.hex $(CPU_DIR)/pla_entry_rom.hex \
-		$(CPU_DIR)/pla_group_entry.hex $(CPU_DIR)/x87/x87_ucode.mem \
+	cp $(CPU_DIR)/ucode.hex $(CPU_DIR)/dispatch_op.hex \
+		$(CPU_DIR)/dispatch_grp.hex $(CPU_DIR)/x87/x87_fpu_ucode.hex \
+		$(CPU_DIR)/x87/x87_fpu_disp.hex $(CPU_DIR)/x87/x87_fpu_kon.hex \
 		$(SIM_DIR)/
 
 package: all

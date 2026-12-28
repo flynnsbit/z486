@@ -16,7 +16,9 @@ foreach image [list \
         [file join $cpu_dir dispatch_op.hex] \
         [file join $cpu_dir dispatch_grp.hex] \
         [file join $cpu_dir ucode.hex] \
-        [file join $cpu_dir x87 x87_ucode.mem]] {
+        [file join $cpu_dir x87 x87_fpu_ucode.hex] \
+        [file join $cpu_dir x87 x87_fpu_disp.hex] \
+        [file join $cpu_dir x87 x87_fpu_kon.hex]] {
     file copy -force $image [file join $build_dir [file tail $image]]
 }
 
@@ -41,7 +43,7 @@ set constraints [open $constraints_file w]
 puts $constraints [format {create_clock -name cpu_clk -period %.6f [get_ports clk]} \
     $period_ns]
 puts $constraints {set_false_path -from [get_ports reset_n]}
-puts $constraints {set_input_delay -clock cpu_clk 0.0 [get_ports {din[*] ready resp_valid intr nmi snoop_addr[*] snoop_valid a20_enable cpu_speed_sel[*] single_step}]}
+puts $constraints {set_input_delay -clock cpu_clk 0.0 [get_ports {din[*] mem_din[*] ready resp_valid intr nmi snoop_addr[*] snoop_valid a20_enable cpu_speed_sel[*] single_step}]}
 puts $constraints {set_output_delay -clock cpu_clk 0.0 [get_ports {addr[*] be[*] burstcount[*] dout[*] valid write io inta dbg_CS[*] dbg_EIP[*] dbg_CS_base[*] dbg_pe dbg_vm dbg_x87_state[*] triple_fault_reset}]}
 close $constraints
 read_xdc $constraints_file

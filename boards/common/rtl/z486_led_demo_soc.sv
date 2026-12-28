@@ -26,8 +26,10 @@ logic        cpu_write;
 logic        cpu_io;
 logic        cpu_resp_valid;
 logic        cpu_inta;
+logic        cpu_line_read;
 
 logic        read_active;
+logic        read_line;
 logic [7:0]  read_beats_left;
 logic [13:0] read_word;
 logic        read_is_rom;
@@ -70,6 +72,7 @@ always_ff @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
         cpu_resp_valid <= 1'b0;
         read_active <= 1'b0;
+        read_line <= 1'b0;
         read_beats_left <= 8'd0;
         read_word <= 14'd0;
         read_is_rom <= 1'b0;
@@ -91,6 +94,7 @@ always_ff @(posedge clk or negedge reset_n) begin
                 end
             end else begin
                 read_active <= 1'b1;
+                read_line <= cpu_line_read;
                 read_beats_left <= (cpu_burstcount == 0) ? 8'd1
                                                          : cpu_burstcount;
                 read_word <= cpu_addr[15:2];
@@ -100,9 +104,13 @@ always_ff @(posedge clk or negedge reset_n) begin
 
         if (read_active) begin
             cpu_resp_valid <= 1'b1;
-            read_word <= read_word + 14'd1;
+            if (read_line)
+                read_word <= {read_word[13:4], read_word[3:0] + 4'd1};
+            else
+                read_word <= read_word + 14'd1;
             if (read_beats_left == 8'd1) begin
                 read_active <= 1'b0;
+                read_line <= 1'b0;
                 read_beats_left <= 8'd0;
             end else begin
                 read_beats_left <= read_beats_left - 8'd1;
@@ -122,8 +130,9 @@ z486 #(
     .addr(cpu_addr),
     .be(cpu_be),
     .burstcount(cpu_burstcount),
-    .line_read(),
+    .line_read(cpu_line_read),
     .din(cpu_din),
+    .mem_din(cpu_din),
     .line_din(128'd0),
     .dout(cpu_dout),
     .valid(cpu_valid),

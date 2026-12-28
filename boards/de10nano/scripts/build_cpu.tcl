@@ -51,8 +51,9 @@ foreach image [list \
         [file join $cpu_dir dispatch_op.mif] \
         [file join $cpu_dir dispatch_grp.mif] \
         [file join $cpu_dir ucode.mif] \
-        [file join $cpu_dir x87 x87_ucode.mif] \
-        [file join $cpu_dir x87 x87_command_decode.mif]] {
+        [file join $cpu_dir x87 x87_fpu_ucode.mif] \
+        [file join $cpu_dir x87 x87_fpu_disp.mif] \
+        [file join $cpu_dir x87 x87_fpu_kon.mif]] {
     file copy -force $image [file join $build_dir [file tail $image]]
     set_global_assignment -name MIF_FILE $image
 }
@@ -75,7 +76,7 @@ set_global_assignment -name SDC_FILE $constraints_file
 set_location_assignment PIN_V11 -to clk
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to clk
 foreach port {
-    reset_n addr[*] be[*] burstcount[*] din[*] dout[*] valid ready write io
+    reset_n addr[*] be[*] burstcount[*] din[*] mem_din[*] dout[*] valid ready write io
     resp_valid intr nmi inta snoop_addr[*] snoop_valid a20_enable
     cpu_speed_sel[*] single_step dbg_CS[*] dbg_EIP[*] dbg_CS_base[*]
     dbg_pe dbg_vm dbg_x87_state[*] triple_fault_reset

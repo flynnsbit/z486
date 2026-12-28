@@ -40,7 +40,7 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
     reg         mem_line_resp_valid = 1'b0;
     reg         mem_stall = 1'b0;
     reg         wide_mode = 1'b0;
-    reg         wide_pending = 1'b0;
+    reg   [3:0] wide_left = 4'd0;
     reg  [31:0] wide_addr = 32'h0;
     integer     mem_request_count = 0;
     integer     narrow_response_count = 0;
@@ -70,19 +70,28 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
         .cpu_be(cpu_be),
         .cpu_valid(cpu_valid),
         .cpu_write(cpu_write),
-        .cpu_uncacheable(cpu_addr[31:17] == 15'h5),
+        .cpu_uncacheable(1'b0),
+        .cpu_is_vga_lfb(cpu_addr[31:17] == 15'h5),
+        .cpu_is_shared(ENABLE_SHARED_MAILBOX && (cpu_addr[31:13] == 19'h67)),
+        .cpu_is_uma_rom(ENABLE_SHARED_MAILBOX && (cpu_addr[31:18] == 14'h0003)),
         .cpu_ready(cpu_ready),
         .cpu_wr_ready(),
+        .cpu_fill_store_ok(),
         .cpu_resp_valid(cpu_resp_valid),
         .stores_drained(stores_drained),
+        .vga_stores_drained(),
         .vipt_probe_offset(vipt_probe_offset),
         .vipt_probe_valid(vipt_probe_valid),
         .vipt_probe_ready(vipt_probe_ready),
         .vipt_probe_accepted(vipt_probe_accepted),
         .vipt_resolve_phys_addr(vipt_resolve_phys_addr),
+        .vipt_resolve_be(4'hF),
         .vipt_resolve_valid(vipt_resolve_valid),
         .vipt_resolve_data(vipt_resolve_data),
         .vipt_resolve_hit(vipt_resolve_hit),
+        .e_vipt_valid(1'b0),
+        .e_vipt_phys_addr(32'd0),
+        .e_vipt_be(4'hF),
         .vipt_resolve_fill(vipt_resolve_fill),
         .vipt_fill_start(vipt_fill_start),
 
@@ -170,13 +179,13 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
         mem_line_resp_valid <= 1'b0;
         mem_dout <= 32'h0;
 
-        if (wide_pending) begin
-            mem_line_dout <= {mem_get32(wide_addr + 32'd12),
-                              mem_get32(wide_addr + 32'd8),
+        if (wide_left != 4'd0) begin
+            mem_line_dout <= {64'd0,
                               mem_get32(wide_addr + 32'd4),
                               mem_get32(wide_addr)};
             mem_line_resp_valid <= 1'b1;
-            wide_pending <= 1'b0;
+            wide_addr <= wide_addr + 32'd8;
+            wide_left <= wide_left - 4'd1;
             line_response_count <= line_response_count + 1;
         end
 
@@ -188,7 +197,7 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
             narrow_response_count <= narrow_response_count + 1;
         end
 
-        if (mem_valid && !mem_ready && rd_left == 8'd0 && !wide_pending &&
+        if (mem_valid && !mem_ready && rd_left == 8'd0 && wide_left == 4'd0 &&
             !mem_stall) begin
             mem_ready <= 1'b1;
             mem_request_count <= mem_request_count + 1;
@@ -199,9 +208,9 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
                 if (mem_be[1]) mem[mem_addr[11:0] + 1] <= mem_din[15:8];
                 if (mem_be[2]) mem[mem_addr[11:0] + 2] <= mem_din[23:16];
                 if (mem_be[3]) mem[mem_addr[11:0] + 3] <= mem_din[31:24];
-            end else if (wide_mode && mem_burstcount == 8'd4) begin
+            end else if (wide_mode && mem_burstcount == 8'd16) begin
                 wide_addr <= mem_addr;
-                wide_pending <= 1'b1;
+                wide_left <= 4'd8;
             end else begin
                 if (check_uncached_order && mem_addr == 32'h000A_0108 && !saw_uncached_write_104) begin
                     $display("L1 ORDER FAIL uncached read bypassed older posted write");
@@ -350,8 +359,7 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
         snoop_valid <= 1'b0;
         cache_read(32'h40, 4'hF, 32'hCAFE_BABE);       // snoop invalidated line
 
-        // The KV260 DDR backend returns a complete 16-byte cache line in one
-        // response. No four-DWORD response sequence is required at this port.
+        // Wide 64-bit DDR3 bursts return a 64-byte line in 8 beats (mem_line_dout[63:0]).
         mem_put32(32'h180, 32'h1800_0000);
         mem_put32(32'h184, 32'h1800_0001);
         mem_put32(32'h188, 32'h1800_0002);
@@ -362,7 +370,8 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
         narrow_response_before = narrow_response_count;
         line_response_before = line_response_count;
         cache_read(32'h188, 4'hF, 32'h1800_0002);
-        if (line_response_count != line_response_before + 1 ||
+        do @(negedge clk); while (!cpu_ready);
+        if (line_response_count != line_response_before + 8 ||
             narrow_response_count != narrow_response_before) begin
             $display("L1 WIDE FILL response counts line=%0d narrow=%0d",
                      line_response_count, narrow_response_count);
@@ -370,7 +379,7 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
         end
         cache_read(32'h180, 4'hF, 32'h1800_0000);
         if (mem_request_count != mem_request_before + 1) begin
-            $display("L1 WIDE FILL was not installed after one line response");
+            $display("L1 WIDE FILL was not installed after 8 wide beats");
             $fatal(1);
         end
 

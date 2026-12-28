@@ -63,8 +63,9 @@ foreach image [list \
         [file join $cpu_dir dispatch_op.mif] \
         [file join $cpu_dir dispatch_grp.mif] \
         [file join $cpu_dir ucode.mif] \
-        [file join $cpu_dir x87 x87_ucode.mif] \
-        [file join $cpu_dir x87 x87_command_decode.mif]] {
+        [file join $cpu_dir x87 x87_fpu_ucode.mif] \
+        [file join $cpu_dir x87 x87_fpu_disp.mif] \
+        [file join $cpu_dir x87 x87_fpu_kon.mif]] {
     file copy -force $image [file join $build_dir [file tail $image]]
     set_global_assignment -name MIF_FILE $image
 }

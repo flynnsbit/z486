@@ -32,7 +32,9 @@ foreach image [list \
         [file join $cpu_dir dispatch_op.hex] \
         [file join $cpu_dir dispatch_grp.hex] \
         [file join $cpu_dir ucode.hex] \
-        [file join $cpu_dir x87 x87_ucode.mem] \
+        [file join $cpu_dir x87 x87_fpu_ucode.hex] \
+        [file join $cpu_dir x87 x87_fpu_disp.hex] \
+        [file join $cpu_dir x87 x87_fpu_kon.hex] \
         [file join $cpu_dir boards firmware blink.hex]] {
     add_files -norecurse $image
     set_property file_type {Memory Initialization Files} [get_files $image]

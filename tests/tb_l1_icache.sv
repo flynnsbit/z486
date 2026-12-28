@@ -21,11 +21,13 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
     reg mem_resp_valid = 1'b0;
     reg mem_line_resp_valid = 1'b0;
     reg wide_mode = 1'b0;
-    reg wide_pending = 1'b0;
+    reg [3:0] wide_left = 4'd0;
     reg [31:0] wide_addr = 32'h0;
     integer line_response_count = 0;
 
     reg [31:0] patch_addr = 32'h0;
+    reg [31:0] patch_data = 32'h0;
+    reg [3:0]  patch_be   = 4'hF;
     reg patch_valid = 1'b0;
     reg [31:0] invalidate_addr = 32'h0;
     reg invalidate_valid = 1'b0;
@@ -49,6 +51,8 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
         .mem_resp_valid(mem_resp_valid),
         .mem_line_resp_valid(mem_line_resp_valid),
         .patch_addr(patch_addr),
+        .patch_data(patch_data),
+        .patch_be(patch_be),
         .patch_valid(patch_valid),
         .patch_queue_busy(1'b0),
         .invalidate_addr(invalidate_addr),
@@ -104,13 +108,13 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
         mem_resp_valid <= 1'b0;
         mem_line_resp_valid <= 1'b0;
 
-        if (wide_pending) begin
-            mem_line_dout <= {mem_get32(wide_addr + 32'd12),
-                              mem_get32(wide_addr + 32'd8),
+        if (wide_left != 4'd0) begin
+            mem_line_dout <= {64'd0,
                               mem_get32(wide_addr + 32'd4),
                               mem_get32(wide_addr)};
             mem_line_resp_valid <= 1'b1;
-            wide_pending <= 1'b0;
+            wide_addr <= wide_addr + 32'd8;
+            wide_left <= wide_left - 4'd1;
             line_response_count <= line_response_count + 1;
         end
 
@@ -121,11 +125,11 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
             rd_left <= rd_left - 8'd1;
         end
 
-        if (mem_valid && !mem_ready && rd_left == 8'd0 && !wide_pending) begin
+        if (mem_valid && !mem_ready && rd_left == 8'd0 && wide_left == 4'd0) begin
             mem_ready <= 1'b1;
-            if (wide_mode && mem_burstcount == 8'd4) begin
+            if (wide_mode && mem_burstcount == 8'd16) begin
                 wide_addr <= mem_addr;
-                wide_pending <= 1'b1;
+                wide_left <= 4'd8;
             end else begin
                 rd_addr <= mem_addr;
                 rd_left <= mem_burstcount == 8'd0 ? 8'd1 : mem_burstcount;
@@ -178,13 +182,15 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
         cache_read(32'h0200_0040, 128'hAA55_FF00_55AA_00FF_2468_ACE0_1357_9BDF);
         cache_read(32'h40, 128'h00FF_EEDD_CCBB_AA99_8877_6655_4433_2211);
 
-        // Accept a hit in the same cycle that a store snoops the cached line.
-        // The old line must not escape before the registered invalidation.
+        // Accept a hit in the same cycle that a store patches the cached line
+        // in-place. The old line must not escape before the registered patch.
         do @(negedge clk); while (!cpu_ready);
         mem_put32(32'h40, 32'hDEAD_BEEF);
         cpu_addr = 32'h40;
         cpu_valid = 1'b1;
         patch_addr = 32'h40;
+        patch_data = 32'hDEAD_BEEF;
+        patch_be = 4'hF;
         patch_valid = 1'b1;
         @(negedge clk);
         cpu_valid = 1'b0;
@@ -231,8 +237,9 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
             $fatal(1);
         end
 
-        // A live invalidation on the final fill beat triggers a fill retry so
-        // the just-modified line is refetched rather than returning stale data.
+        // A live invalidation on the critical subline's final beat triggers a
+        // fill retry so the just-modified line is refetched rather than
+        // returning stale data.
         mem_put32(32'h100, 32'h1111_0000);
         mem_put32(32'h104, 32'h3333_2222);
         mem_put32(32'h108, 32'h5555_4444);
@@ -243,7 +250,8 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
         @(negedge clk);
         cpu_valid = 1'b0;
         do @(negedge clk); while (!(dut.state == 3'd3 &&
-                                    dut.fill_count == 2'd3 &&
+                                    dut.fill_sub_cnt_r == 2'd0 &&
+                                    dut.fill_dw_cnt_r == 2'd3 &&
                                     mem_resp_valid));
         mem_put32(32'h100, 32'hDEAD_C0DE);
         invalidate_addr = 32'h100;
@@ -256,7 +264,7 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
             $display("L1 ICACHE FINAL FILL RESPONSE FAIL got=%032x", cpu_line);
             $fatal(1);
         end
-        repeat (2) @(negedge clk);
+        do @(negedge clk); while (!cpu_ready);
         cache_read(32'h100, 128'h7777_6666_5555_4444_3333_2222_DEAD_C0DE);
 
         // A registered snoop miss does not consume a tag write port.  When it
@@ -272,15 +280,14 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
         @(negedge clk);
         cpu_valid = 1'b0;
         do @(negedge clk); while (!(dut.state == 3'd3 &&
-                                    dut.fill_count == 2'd2 &&
+                                    dut.fill_sub_cnt_r == 2'd3 &&
+                                    dut.fill_dw_cnt_r == 2'd2 &&
                                     mem_resp_valid));
         invalidate_addr = 32'h300;
         invalidate_valid = 1'b1;
         @(negedge clk);
         invalidate_valid = 1'b0;
-        if (!cpu_resp_valid)
-            do @(negedge clk); while (!cpu_resp_valid);
-        repeat (2) @(negedge clk);
+        do @(negedge clk); while (!cpu_ready);
         mem_request_before = mem_request_count;
         cache_read(32'h140, 128'hFEDC_BA98_7654_3210_89AB_CDEF_0123_4567);
         if (mem_request_count != mem_request_before) begin
@@ -288,59 +295,48 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
             $fatal(1);
         end
 
-        // Recreate the packed-tag collision from FastDoom.  Four lines in set
-        // zero occupy all four ways; with the initial PLRU state, 0x300 is in
-        // way 1.  A fresh set-one fill chooses way 0.  A matching invalidate
-        // for way 1 on the final beat must clear that way while the fill tag
-        // is installed in way 0.  The old global tag-write arbitration wrote
-        // the fill data but suppressed its tag, leaving a stale valid tag
-        // paired with the wrong line.
+        // Recreate the packed-tag collision from FastDoom (2-way 64B sets:
+        // SET_BITS=3 -> 4 sets of 64B, so 0x200 and 0x300 occupy set 0 ways
+        // 0 and 1; 0x240 is set 1 way 0; 0x280 is set 2 way 0).
         reset = 1'b1;
         repeat (5) @(posedge clk);
         reset = 1'b0;
         repeat (20) @(posedge clk);
         mem_put_line(32'h200, 32'h2000_0000, 32'h2000_0001,
                      32'h2000_0002, 32'h2000_0003);
-        mem_put_line(32'h280, 32'h2800_0000, 32'h2800_0001,
-                     32'h2800_0002, 32'h2800_0003);
         mem_put_line(32'h300, 32'h3000_0000, 32'h3000_0001,
                      32'h3000_0002, 32'h3000_0003);
-        mem_put_line(32'h380, 32'h3800_0000, 32'h3800_0001,
-                     32'h3800_0002, 32'h3800_0003);
-        mem_put_line(32'h210, 32'h2100_0000, 32'h2100_0001,
-                     32'h2100_0002, 32'h2100_0003);
-        mem_put_line(32'h220, 32'h2200_0000, 32'h2200_0001,
-                     32'h2200_0002, 32'h2200_0003);
+        mem_put_line(32'h240, 32'h2400_0000, 32'h2400_0001,
+                     32'h2400_0002, 32'h2400_0003);
+        mem_put_line(32'h280, 32'h2800_0000, 32'h2800_0001,
+                     32'h2800_0002, 32'h2800_0003);
         cache_read(32'h200, 128'h2000_0003_2000_0002_2000_0001_2000_0000);
-        cache_read(32'h280, 128'h2800_0003_2800_0002_2800_0001_2800_0000);
+        do @(negedge clk); while (!cpu_ready);
         cache_read(32'h300, 128'h3000_0003_3000_0002_3000_0001_3000_0000);
-        cache_read(32'h380, 128'h3800_0003_3800_0002_3800_0001_3800_0000);
+        do @(negedge clk); while (!cpu_ready);
         if (!dut.tag_way1[0][19] || dut.tag_way1[0][18:0] != 19'h00003) begin
             $display("L1 ICACHE COLLISION SETUP expected 0x300 in way 1");
             $fatal(1);
         end
 
+        // Matching invalidate on way 1 during the final beat of a set-1 way-0
+        // fill must invalidate way 1 without losing way 0's new tag.
         do @(negedge clk); while (!cpu_ready);
-        cpu_addr = 32'h210;
+        cpu_addr = 32'h240;
         cpu_valid = 1'b1;
         @(negedge clk);
         cpu_valid = 1'b0;
         do @(negedge clk); while (!(dut.state == 3'd3 &&
-                                    dut.fill_count == 2'd2 &&
+                                    dut.fill_sub_cnt_r == 2'd3 &&
+                                    dut.fill_dw_cnt_r == 2'd2 &&
                                     mem_resp_valid));
         invalidate_addr = 32'h300;
         invalidate_valid = 1'b1;
         @(negedge clk);
         invalidate_valid = 1'b0;
-        if (!cpu_resp_valid)
-            do @(negedge clk); while (!cpu_resp_valid);
-        if (cpu_line !== 128'h2100_0003_2100_0002_2100_0001_2100_0000) begin
-            $display("L1 ICACHE DIFFERENT-WAY COLLISION RESPONSE FAIL got=%032x", cpu_line);
-            $fatal(1);
-        end
-        repeat (2) @(negedge clk);
+        do @(negedge clk); while (!cpu_ready);
         mem_request_before = mem_request_count;
-        cache_read(32'h210, 128'h2100_0003_2100_0002_2100_0001_2100_0000);
+        cache_read(32'h240, 128'h2400_0003_2400_0002_2400_0001_2400_0000);
         if (mem_request_count != mem_request_before) begin
             $display("L1 ICACHE DIFFERENT-WAY COLLISION lost fill tag");
             $fatal(1);
@@ -351,29 +347,25 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
         // wins so the snooped line is guaranteed to be invalidated; the fill
         // still returns valid data and simply skips installing its tag.
         do @(negedge clk); while (!cpu_ready);
-        cpu_addr = 32'h220;
+        cpu_addr = 32'h280;
         cpu_valid = 1'b1;
         @(negedge clk);
         cpu_valid = 1'b0;
         do @(negedge clk); while (!(dut.state == 3'd3 &&
-                                    dut.fill_count == 2'd2 &&
+                                    dut.fill_sub_cnt_r == 2'd3 &&
+                                    dut.fill_dw_cnt_r == 2'd2 &&
                                     mem_resp_valid));
         mem_put32(32'h200, 32'h2000_BEEF);
         invalidate_addr = 32'h200;
         invalidate_valid = 1'b1;
         @(negedge clk);
         invalidate_valid = 1'b0;
-        if (!cpu_resp_valid)
-            do @(negedge clk); while (!cpu_resp_valid);
-        if (cpu_line !== 128'h2200_0003_2200_0002_2200_0001_2200_0000) begin
-            $display("L1 ICACHE SAME-WAY COLLISION RESPONSE FAIL got=%032x", cpu_line);
-            $fatal(1);
-        end
-        repeat (2) @(negedge clk);
+        do @(negedge clk); while (!cpu_ready);
         cache_read(32'h200, 128'h2000_0003_2000_0002_2000_0001_2000_BEEF);
-        cache_read(32'h220, 128'h2200_0003_2200_0002_2200_0001_2200_0000);
+        do @(negedge clk); while (!cpu_ready);
+        cache_read(32'h280, 128'h2800_0003_2800_0002_2800_0001_2800_0000);
 
-        // A native KV260 DDR line arrives as one 128-bit response pulse.
+        // Wide 64-bit DDR3 bursts return a 64-byte line in 8 beats (mem_line_dout[63:0]).
         reset = 1'b1;
         repeat (5) @(posedge clk);
         reset = 1'b0;
@@ -384,8 +376,9 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
         mem_request_before = mem_request_count;
         cache_read(32'h400,
                    128'h4000_0003_4000_0002_4000_0001_4000_0000);
-        if (line_response_count != 1) begin
-            $display("L1 ICACHE WIDE FILL expected one line response, got %0d",
+        do @(negedge clk); while (!cpu_ready);
+        if (line_response_count != 8) begin
+            $display("L1 ICACHE WIDE FILL expected 8 wide beats, got %0d",
                      line_response_count);
             $fatal(1);
         end

@@ -78,6 +78,7 @@ module tb_dhrystone;
         .burstcount(cpu_burstcount),
 `ifdef Z486_CURRENT_CORE
         .line_read(),
+        .mem_din(cpu_din),
         .line_din(128'd0),
 `endif
 `endif
@@ -462,6 +463,9 @@ module tb_dhrystone;
         dut.CR3 = 32'h0000_0000;
         dut.gpr[0] = 32'h0;
         dut.gpr[1] = 32'h0;
+        dut.ecx_neg5_r  = 5'd0;
+        dut.ecx_lo5_z_r = 1'b1;
+        dut.ecx_lo5_1_r = 1'b0;
         dut.gpr[2] = 32'h0;
         dut.gpr[3] = 32'h0;
         dut.gpr[4] = 32'h0000_FF00;
@@ -483,8 +487,12 @@ module tb_dhrystone;
         dut.gdtr_limit = 16'h0FFF;
         dut.prefetch_inst.pf_eip = 32'h0;
         dut.prefetch_inst.d1_eip = 32'h0;
-        dut.prefetch_inst.rd_ptr = {1'b0, LINEAR_BASE[3:0]};
-        dut.prefetch_inst.wr_ptr = {1'b0, LINEAR_BASE[3:0]};
+        dut.cs_limit_max_r   = DEFAULT_CODE_FLAGS[6] && (SEG_LIMIT == 20'hFFFFF);
+        dut.cs_limit_ge64k_r = DEFAULT_CODE_FLAGS[6] || (&SEG_LIMIT[15:0]);
+        dut.cs_limit_r       = DEFAULT_CODE_FLAGS[6] ? {SEG_LIMIT, 12'hFFF} : {12'h000, SEG_LIMIT};
+        dut.cs32_now_r       = DEFAULT_CODE_FLAGS[7];
+        dut.pe_novm_r        = 1'b1;
+        dut.pm_not_cpl0_r    = 1'b0;
 `else
         force dut.CR0 = 32'h8000_0001;
         force dut.CR3 = 32'h0000_0000;
@@ -579,8 +587,15 @@ module tb_dhrystone;
     always @(posedge clk) begin
         if (reset_n) begin
             cycle <= cycle + 1;
+`ifdef Z486_CURRENT_CORE
+            if ((dut.i_issue && !dut.e_squash_w) || dut.w_fused_v_r)
+                instruction_count <= instruction_count +
+                    ((dut.i_issue && !dut.e_squash_w) ? 64'd1 : 64'd0) +
+                    (dut.w_fused_v_r ? 64'd1 : 64'd0);
+`else
             if (instruction_retire)
                 instruction_count <= instruction_count + 1;
+`endif
 
             if (test_done) begin
                 #50;

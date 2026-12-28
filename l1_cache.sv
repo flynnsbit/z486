@@ -4,13 +4,14 @@
 //
 `include "z486_platform.svh"
 module l1_cache #(
-    // Four ways, 16 bytes per line. SET_BITS=7 gives the default 8KB data
-    // cache (128 sets x 4 ways x 16 B); use 8 for 16KB.
+    // Four ways; SET_BITS sizes total capacity (SET_BITS=8 -> 16KB, 7 -> 8KB)
+    // independent of LINE_BYTES (64B default -> 64 sets x 4 ways x 64B = 16KB).
     parameter integer SET_BITS = 7,
+    parameter integer LINE_BYTES = 64,
     parameter PROTECT_UMA_ROM = 0,
     parameter ENABLE_SHARED_MAILBOX = 0,
-    // 1: a line fill requests the missing dword first and memory returns the
-    // line's dwords in wrapping order from it (critical word first).
+    // 1: a line fill requests the missing qword first and memory returns the
+    // line's 64-bit beats in wrapping order from it (critical word first).
     parameter LINE_WRAP = 0
 ) (
     input         clk,
@@ -29,8 +30,12 @@ module l1_cache #(
     input         cpu_valid,
     input         cpu_write,
     input         cpu_uncacheable,
+    input         cpu_is_vga_lfb,
+    input         cpu_is_shared,
+    input         cpu_is_uma_rom,
     output        cpu_ready,      // a read may be presented (registered)
     output        cpu_wr_ready,   // a write may be presented (registered)
+    output        cpu_fill_store_ok, // S_FILL after CWF return with storeq room (allows 1 buffered ws store)
     output        cpu_resp_valid,
     output        stores_drained,
     output        vga_stores_drained,
@@ -54,10 +59,22 @@ module l1_cache #(
     output        vipt_probe_accepted,
     output        vipt_probe_direct_accepted,
     input  [31:0] vipt_resolve_phys_addr,
-    input   [2:0] vipt_resolve_bytes,
+    input   [3:0] vipt_resolve_be,
     input         vipt_resolve_valid,
     output [31:0] vipt_resolve_data,
+    output [31:0] vipt_resolve_data_hi,
+    output [31:0] vipt_resolve_d01,
+    output [31:0] vipt_resolve_d23,
+    output        vipt_resolve_stlf_hit,
+    output [31:0] vipt_resolve_stlf_data,
     output        vipt_resolve_hit,
+    output        vipt_resolve_retry,
+    // Dedicated pure-FF Stage-E legacy/REP VIPT hit check (100% severed from Stage-M fast_tlb!)
+    input         e_vipt_valid,
+    input  [31:0] e_vipt_phys_addr,
+    input   [3:0] e_vipt_be,
+    output        e_vipt_hit,
+    output        e_vipt_retry,
     // A missing resolve that may fill at once (a cacheable direct load): the
     // cache starts the line fill in the resolve cycle (vipt_fill_start) and
     // returns the missing dword on vipt_fill_resp_* instead of the CPU port.
@@ -88,44 +105,47 @@ module l1_cache #(
     input         cache_enable
 );
 
-localparam integer WORD_OFFSET_BITS = 2;
-localparam integer BYTE_OFFSET_BITS = 2;
-localparam integer LINE_OFFSET_BITS = WORD_OFFSET_BITS + BYTE_OFFSET_BITS;
-localparam integer NUM_SETS = 1 << SET_BITS;
-localparam integer BRAM_ADDR_BITS = SET_BITS + WORD_OFFSET_BITS;
-localparam integer BANK_ADDR_BITS = SET_BITS + 1;
-localparam integer PHYS_ADDR_BITS = 27; // maximum supported RAM is 128MB
-localparam integer TAG_BITS = PHYS_ADDR_BITS - LINE_OFFSET_BITS - SET_BITS;
-localparam integer SET_LSB = LINE_OFFSET_BITS;
-localparam integer SET_MSB = SET_LSB + SET_BITS - 1;
-localparam integer TAG_LSB = SET_MSB + 1;
-localparam integer TAG_MSB = PHYS_ADDR_BITS - 1;
-localparam integer TAG_RAM_BITS = (TAG_BITS < 16) ? 16 : (TAG_BITS + 1);
-localparam integer TAG_VALID_BIT = TAG_BITS;
-localparam integer STOREQ_DEPTH = 16;
-localparam integer STOREQ_IDX_BITS = 4;
-localparam integer STOREQ_CNT_BITS = 5;
+localparam integer WORD_OFFSET_BITS  = $clog2(LINE_BYTES / 4);
+localparam integer QWORD_OFFSET_BITS = WORD_OFFSET_BITS - 1;
+localparam integer BYTE_OFFSET_BITS  = 2;
+localparam integer LINE_OFFSET_BITS  = WORD_OFFSET_BITS + BYTE_OFFSET_BITS;
+localparam integer EFF_SET_BITS      = SET_BITS - (WORD_OFFSET_BITS - 2);
+localparam integer NUM_SETS          = 1 << EFF_SET_BITS;
+localparam integer BRAM_ADDR_BITS    = EFF_SET_BITS + WORD_OFFSET_BITS;
+localparam integer BANK_ADDR_BITS    = EFF_SET_BITS + QWORD_OFFSET_BITS;
+localparam integer PHYS_ADDR_BITS    = 27; // maximum supported RAM is 128MB
+localparam integer TAG_BITS          = PHYS_ADDR_BITS - LINE_OFFSET_BITS - EFF_SET_BITS;
+localparam integer SET_LSB           = LINE_OFFSET_BITS;
+localparam integer SET_MSB           = SET_LSB + EFF_SET_BITS - 1;
+localparam integer TAG_LSB           = SET_MSB + 1;
+localparam integer TAG_MSB           = PHYS_ADDR_BITS - 1;
+localparam integer TAG_RAM_BITS      = (TAG_BITS < 16) ? 16 : (TAG_BITS + 1);
+localparam integer TAG_VALID_BIT     = TAG_BITS;
+localparam integer STOREQ_DEPTH      = 16;
+localparam integer STOREQ_IDX_BITS   = 4;
+localparam integer STOREQ_CNT_BITS   = 5;
 localparam [STOREQ_CNT_BITS-1:0] STOREQ_DEPTH_VALUE = 5'd16;
-localparam [STOREQ_IDX_BITS-1:0] STOREQ_LAST_IDX = 4'd15;
-localparam [SET_BITS-1:0] LAST_SET = SET_BITS'(NUM_SETS - 1);
+localparam [STOREQ_IDX_BITS-1:0] STOREQ_LAST_IDX    = 4'd15;
+localparam [EFF_SET_BITS-1:0] LAST_SET = EFF_SET_BITS'(NUM_SETS - 1);
 
 // Set/word array index from the physical address page-offset bits
 // (cpu_addr[11:2], translation-invariant -- available without the TLB result).
-wire [SET_BITS-1:0] cpu_set = cpu_addr[SET_MSB:SET_LSB];
-wire [SET_BITS-1:0] cpu_preread_set =
+wire [EFF_SET_BITS-1:0] cpu_set = cpu_addr[SET_MSB:SET_LSB];
+wire [EFF_SET_BITS-1:0] cpu_preread_set =
     cpu_preread_offset[SET_MSB:SET_LSB];
 wire [WORD_OFFSET_BITS-1:0] cpu_preread_word =
     cpu_preread_offset[LINE_OFFSET_BITS-1:BYTE_OFFSET_BITS];
-wire [SET_BITS-1:0] vipt_probe_set = vipt_probe_offset[SET_MSB:SET_LSB];
+wire [EFF_SET_BITS-1:0] vipt_probe_set = vipt_probe_offset[SET_MSB:SET_LSB];
 wire [WORD_OFFSET_BITS-1:0] vipt_probe_word =
     vipt_probe_offset[LINE_OFFSET_BITS-1:BYTE_OFFSET_BITS];
-wire [SET_BITS-1:0] snoop_set = snoop_addr[SET_MSB:SET_LSB];
+wire [EFF_SET_BITS-1:0] snoop_set = snoop_addr[SET_MSB:SET_LSB];
 // These addresses are already translated and A20-gated by cache_unit. Never
 // use a linear-address test: paged aliases must see host updates as well.
-wire shared_request = ENABLE_SHARED_MAILBOX && (cpu_addr[31:13] == 19'h67);
+// Pre-decoded in parallel with normal_cache_req inside cache_unit (severs normal_cache_req fo=71 2.77ns mux + 25b cmp from w_uncache_r!)
+wire shared_request = ENABLE_SHARED_MAILBOX && cpu_is_shared;
 wire shared_resolve = ENABLE_SHARED_MAILBOX &&
                       (vipt_resolve_phys_addr[31:13] == 19'h67);
-wire vga_or_lfb_request = (cpu_addr[31:17] == 15'h5) || (cpu_addr[31:22] == 10'h03E);
+wire vga_or_lfb_request = cpu_is_vga_lfb;
 wire request_uncacheable = !cache_enable || cpu_uncacheable || shared_request || vga_or_lfb_request;
 `ifdef VERILATOR
 // Simulation harness switch: a loaded snapshot whose BIOS keeps state in its
@@ -138,16 +158,16 @@ wire sim_uma_rom_writable = 1'b0;
 // Decode the full address: a partial compare also protects the 32MB aliases
 // (0x20C0000-0x20FFFFF, ...) and silently drops writes to that RAM.
 wire cpu_protect_write = PROTECT_UMA_ROM && !sim_uma_rom_writable && cpu_write &&
-                         (cpu_addr[31:18] == 14'h0003) && !shared_request;
+                         cpu_is_uma_rom && !shared_request;
 
 // Tag/data storage.
 // Keep validity in the otherwise under-filled tag RAM word. This removes four
 // asynchronously indexed 256-bit register arrays from the preread address
 // path without changing the synchronous lookup boundary.
-`Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way0 [0:NUM_SETS-1];
-`Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way1 [0:NUM_SETS-1];
-`Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way2 [0:NUM_SETS-1];
-`Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way3 [0:NUM_SETS-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK reg [TAG_RAM_BITS-1:0] tag_way0 [0:NUM_SETS-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK reg [TAG_RAM_BITS-1:0] tag_way1 [0:NUM_SETS-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK reg [TAG_RAM_BITS-1:0] tag_way2 [0:NUM_SETS-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK reg [TAG_RAM_BITS-1:0] tag_way3 [0:NUM_SETS-1];
 // Mirrored store-tag Port 1 so stores check L1D hit without stealing Read Port 0.
 `Z486_BLOCK_RAM_NO_RW_CHECK reg [TAG_RAM_BITS-1:0] st_tag_way0 [0:NUM_SETS-1];
 `Z486_BLOCK_RAM_NO_RW_CHECK reg [TAG_RAM_BITS-1:0] st_tag_way1 [0:NUM_SETS-1];
@@ -155,26 +175,26 @@ wire cpu_protect_write = PROTECT_UMA_ROM && !sim_uma_rom_writable && cpu_write &
 `Z486_BLOCK_RAM_NO_RW_CHECK reg [TAG_RAM_BITS-1:0] st_tag_way3 [0:NUM_SETS-1];
 `Z486_BLOCK_RAM_NO_RW_CHECK reg [2:0] plru_set [0:NUM_SETS-1];
 
-// Even/odd dword-banked data RAMs (0 extra M10Ks: each bank holds NUM_SETS*2 dwords).
-// Allows 1-cycle 64-bit intra-line unaligned VIPT loads across adjacent dwords.
+// Even/odd dword-banked data RAMs (0 extra M10Ks: each bank holds 2^BANK_ADDR_BITS dwords).
+// Allows 1-cycle 64-bit intra-line unaligned VIPT loads AND 1-cycle 64-bit DDR3 fill writes!
 `ifdef Z486_XILINX
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way0_e [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way1_e [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way2_e [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way3_e [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way0_o [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way1_o [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way2_o [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way3_o [0:(NUM_SETS << 1)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way0_e [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way1_e [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way2_e [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way3_e [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way0_o [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way1_o [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way2_o [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [31:0] data_way3_o [0:(1 << BANK_ADDR_BITS)-1];
 `else
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way0_e [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way1_e [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way2_e [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way3_e [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way0_o [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way1_o [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way2_o [0:(NUM_SETS << 1)-1];
-`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way3_o [0:(NUM_SETS << 1)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way0_e [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way1_e [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way2_e [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way3_e [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way0_o [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way1_o [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way2_o [0:(1 << BANK_ADDR_BITS)-1];
+`Z486_BLOCK_RAM_NO_RW_CHECK logic [3:0][7:0] data_way3_o [0:(1 << BANK_ADDR_BITS)-1];
 `endif
 
 // Synchronous cache read result for the request accepted in the previous cycle.
@@ -202,8 +222,9 @@ reg        req_valid_r;
 reg [31:0] req_addr_r;
 reg  [3:0] req_be_r;
 reg        req_uncacheable_r;
+reg        rd_snoop_cfl_r;
 wire [TAG_BITS-1:0]         req_tag_r  = req_addr_r[TAG_MSB:TAG_LSB];
-wire [SET_BITS-1:0]         req_set_r  = req_addr_r[SET_MSB:SET_LSB];
+wire [EFF_SET_BITS-1:0]     req_set_r  = req_addr_r[SET_MSB:SET_LSB];
 wire [WORD_OFFSET_BITS-1:0] req_word_r = req_addr_r[LINE_OFFSET_BITS-1:BYTE_OFFSET_BITS];
 
 // Dedicated W-stage store pipeline registers (decoupled from S_LOOKUP read FSM)
@@ -223,6 +244,7 @@ reg [29:0] l_addr_dw_r;
 reg [31:0] l_data_r;
 reg  [3:0] l_be_r;
 reg        wr_ready_r;
+(* preserve *) reg wr_ready_cpu_r;
 
 // Write-through store queue (16-entry MLAB: {is_vga(1), addr_dw(30), be(4), data(32)}).
 (* ramstyle = "MLAB, no_rw_check" *) reg [66:0] storeq_mem [0:STOREQ_DEPTH-1];
@@ -259,19 +281,19 @@ localparam [2:0] S_FILL        = 3'd3;
 localparam [2:0] S_BYPASS_WAIT = 3'd4;
 
 reg [2:0] state;
-reg [SET_BITS-1:0] init_set;
-reg [SET_BITS-1:0] snoop_set_r;
+reg [EFF_SET_BITS-1:0] init_set;
+reg [EFF_SET_BITS-1:0] snoop_set_r;
 reg snoop_valid_r;
 reg [WORD_OFFSET_BITS-1:0] fill_count;
-wire [WORD_OFFSET_BITS-1:0] fill_target_word = req_word_r;
-wire [SET_BITS-1:0]         fill_set         = req_set_r;
-wire [TAG_BITS-1:0]         fill_tag         = req_tag_r;
+wire [WORD_OFFSET_BITS-1:0]  fill_target_word  = req_word_r;
+wire [QWORD_OFFSET_BITS-1:0] fill_target_qword = req_word_r[WORD_OFFSET_BITS-1:1];
+wire [QWORD_OFFSET_BITS-1:0] fill_qword        = fill_count[WORD_OFFSET_BITS-1:1];
+wire [EFF_SET_BITS-1:0]      fill_set          = req_set_r;
+wire [TAG_BITS-1:0]          fill_tag          = req_tag_r;
 reg [1:0] fill_way;
 reg [2:0] fill_plru_r;
 reg fill_requested;
 reg fill_target_returned;
-reg [127:0] wide_fill_line;
-reg wide_fill_install;
 reg fill_direct_r;          // the fill answers vipt_fill_resp, not the CPU port
 reg fill_resp_valid_r;
 reg probe_in_fill_r;        // the resolving probe preread during a fill
@@ -279,11 +301,11 @@ reg probe_in_fill_r;        // the resolving probe preread during a fill
 // Memory-side read request (derived directly from frozen req_addr_r/req_be_r in S_FILL / S_BYPASS_WAIT;
 // writes stream directly from storeq[storeq_tail] into bus_unit at 1.00 store/clock).
 reg        mem_valid_r;
-wire [31:0] fill_mem_addr_w = LINE_WRAP ? {req_addr_r[31:4], fill_target_word, 2'b00}
-                                        : {req_addr_r[31:4], 4'b0000};
+wire [31:0] fill_mem_addr_w = LINE_WRAP ? {req_addr_r[31:LINE_OFFSET_BITS], fill_target_qword, 3'b000}
+                                        : {req_addr_r[31:LINE_OFFSET_BITS], {LINE_OFFSET_BITS{1'b0}}};
 wire [31:0] rd_mem_addr_w   = (state == S_BYPASS_WAIT) ? req_addr_r : fill_mem_addr_w;
 wire  [3:0] rd_mem_be_w     = (state == S_BYPASS_WAIT) ? req_be_r   : 4'hF;
-wire  [7:0] rd_mem_burst_w  = (state == S_BYPASS_WAIT) ? 8'd1       : 8'd4;
+wire  [7:0] rd_mem_burst_w  = (state == S_BYPASS_WAIT) ? 8'd1       : 8'(LINE_BYTES / 4);
 
 assign mem_valid      = mem_valid_r || wr_drain_valid;
 assign mem_write      = !mem_valid_r;
@@ -295,9 +317,11 @@ assign mem_burstcount = mem_valid_r ? rd_mem_burst_w : 8'd1;
 reg [31:0] dout_r;
 reg resp_valid_r;
 reg ready_r;
+reg fill_store_ok_r;
 
-assign cpu_ready    = ready_r;
-assign cpu_wr_ready = wr_ready_r;
+assign cpu_ready         = ready_r;
+assign cpu_wr_ready      = wr_ready_cpu_r;
+assign cpu_fill_store_ok = fill_store_ok_r;
 assign store_patch_addr  = w_addr_r;
 assign store_patch_data  = w_data_r;
 assign store_patch_be    = w_be_r;
@@ -416,7 +440,7 @@ begin
 end
 endfunction
 
-wire [3:0] lookup_hit_vec = {
+wire [3:0] lookup_hit_vec = rd_snoop_cfl_r ? 4'h0 : {
     rd_valid3_r && (rd_tag3_r == req_tag_r),
     rd_valid2_r && (rd_tag2_r == req_tag_r),
     rd_valid1_r && (rd_tag1_r == req_tag_r),
@@ -430,22 +454,36 @@ wire [31:0] lookup_way_ram_data = req_word_r[0] ? lookup_odd_data : lookup_even_
 wire [31:0] lookup_way_data = lookup_way_ram_data;
 wire [TAG_BITS-1:0] vipt_resolve_tag =
     vipt_resolve_phys_addr[TAG_MSB:TAG_LSB];
-// A probe that preread during a fill must not hit the way being refilled in
-// that set: its old tag stays valid until the last dword while the data RAM
-// already holds part of the new line. Capture fill_set and fill_way from early
-// cache state on the preread and compare set bits in the resolve cycle so the
-// D2 issue-cycle EA cone never drives a set comparator here.
-reg  [SET_BITS-1:0] fill_probe_set_r;
+// Pure-FF fill-probe mask evaluated on preread cycle (vipt_probe_set is pure-FF in z486x;
+// deletes Equal11 set comparator off vipt_hit_vec -> e_ld_hit_gate -> ex_state -2.20ns!).
 reg  [3:0]          fill_probe_way_mask_r;
-wire [3:0]          fill_probe_mask_eff =
-    (vipt_resolve_phys_addr[SET_MSB:SET_LSB] == fill_probe_set_r)
-    ? fill_probe_way_mask_r : 4'h0;
-wire [3:0] vipt_hit_vec = ~fill_probe_mask_eff & {
-    rd_valid3_r && (rd_tag3_r == vipt_resolve_tag),
-    rd_valid2_r && (rd_tag2_r == vipt_resolve_tag),
-    rd_valid1_r && (rd_tag1_r == vipt_resolve_tag),
-    rd_valid0_r && (rd_tag0_r == vipt_resolve_tag)
-};
+wire [3:0]          fill_probe_mask_eff = fill_probe_way_mask_r;
+wire [19:0] vipt_tag_xor [0:3];
+assign vipt_tag_xor[0] = rd_tag0_r ^ vipt_resolve_tag;
+assign vipt_tag_xor[1] = rd_tag1_r ^ vipt_resolve_tag;
+assign vipt_tag_xor[2] = rd_tag2_r ^ vipt_resolve_tag;
+assign vipt_tag_xor[3] = rd_tag3_r ^ vipt_resolve_tag;
+(* keep *) wire [3:0] vh_a;
+(* keep *) wire [3:0] vh_b;
+genvar vw;
+generate
+    for (vw = 0; vw < 4; vw++) begin : gen_vipt_hit_cmp
+        wire v_way_w = (vw == 0) ? rd_valid0_r :
+                       (vw == 1) ? rd_valid1_r :
+                       (vw == 2) ? rd_valid2_r : rd_valid3_r;
+        (* keep *) wire [4:0] veq5 = {
+            (vipt_tag_xor[vw][19:17] == 3'd0),
+            (vipt_tag_xor[vw][16:14] == 3'd0),
+            (vipt_tag_xor[vw][13:11] == 3'd0),
+            (vipt_tag_xor[vw][10:8]  == 3'd0),
+            (vipt_tag_xor[vw][7:5]   == 3'd0)
+        };
+        (* keep *) wire vhi_a = (vipt_tag_xor[vw][4:2] == 3'd0);
+        (* keep *) wire vhi_b = !fill_probe_way_mask_r[vw] && v_way_w && (vipt_tag_xor[vw][1:0] == 2'd0);
+        assign vh_a[vw]         = &veq5[3:0];
+        assign vh_b[vw]         = veq5[4] && vhi_a && vhi_b;
+    end
+endgenerate
 // Pre-align all 4 ways by pure-FF page offset [2:0] IN PARALLEL with TLB & 20-bit tag compare
 // (cuts 2 LUTs + ~3.5 ns IC after vipt_hit_vec on the vipt_tlb_w0 -> mem_val_r critical path!).
 function automatic [31:0] align_way_data(
@@ -470,88 +508,164 @@ endfunction
 (* keep *) wire [31:0] vipt_aln_w1 = align_way_data(rd_data1_e_r, rd_data1_o_r, vipt_resolve_phys_addr[2:0]);
 (* keep *) wire [31:0] vipt_aln_w2 = align_way_data(rd_data2_e_r, rd_data2_o_r, vipt_resolve_phys_addr[2:0]);
 (* keep *) wire [31:0] vipt_aln_w3 = align_way_data(rd_data3_e_r, rd_data3_o_r, vipt_resolve_phys_addr[2:0]);
-(* keep *) wire [31:0] vipt_d01    = ({32{vipt_hit_vec[0]}} & vipt_aln_w0) | ({32{vipt_hit_vec[1]}} & vipt_aln_w1);
-(* keep *) wire [31:0] vipt_d23    = ({32{vipt_hit_vec[2]}} & vipt_aln_w2) | ({32{vipt_hit_vec[3]}} & vipt_aln_w3);
-(* keep *) wire vipt_any_hit_k = |vipt_hit_vec;
-// {L, W} byte-lane store-to-load forwarding using pure-FF page-offset [11:2]
-// compares (zero TLB CAM dependence on vipt_resolve_data!). On the rare 1/1024
-// page-offset alias across distinct physical pages, or when an intra-line
-// unaligned load's high dword hits an in-flight W/L store, vipt_fwd_alias defers
-// the load cleanly to the CPU port once W/L advances.
-wire [3:0]  vipt_end_in_dw   = {2'b00, vipt_resolve_phys_addr[1:0]} + {1'b0, vipt_resolve_bytes};
-wire        vipt_hi_needed   = (vipt_end_in_dw > 4'd4) &&
-                               (vipt_resolve_phys_addr[3:2] != 2'b11);
-wire [9:0]  vipt_dw1_off     = {vipt_resolve_phys_addr[11:4],
-                                vipt_resolve_phys_addr[3:2] + 2'd1};
-wire vipt_w_off_match = w_valid_r && !w_protect_r && !w_is_vga_r &&
-                        (w_addr_r[11:2] == vipt_resolve_phys_addr[11:2]);
-wire vipt_l_off_match = l_valid_r && !l_is_vga_r &&
-                        (l_addr_dw_r[9:0] == vipt_resolve_phys_addr[11:2]);
-wire vipt_w_hi_match  = vipt_hi_needed && w_valid_r && !w_protect_r && !w_is_vga_r &&
-                        (w_addr_r[11:2] == vipt_dw1_off);
-wire vipt_l_hi_match  = vipt_hi_needed && l_valid_r && !l_is_vga_r &&
-                        (l_addr_dw_r[9:0] == vipt_dw1_off);
-wire vipt_fwd_alias   = (vipt_w_off_match && (w_addr_r[31:12]    != vipt_resolve_phys_addr[31:12])) ||
-                        (vipt_l_off_match && (l_addr_dw_r[29:10] != vipt_resolve_phys_addr[31:12])) ||
-                        vipt_w_hi_match || vipt_l_hi_match;
-logic [3:0]  vipt_fwd_mask;
-logic [31:0] vipt_fwd_bytes;
-always_comb begin
-    for (int b = 0; b < 4; b++) begin
-        if (vipt_w_off_match && w_be_r[b]) begin
-            vipt_fwd_mask[b]         = 1'b1;
-            vipt_fwd_bytes[8*b +: 8] = w_data_r[8*b +: 8];
-        end else if (vipt_l_off_match && l_be_r[b]) begin
-            vipt_fwd_mask[b]         = 1'b1;
-            vipt_fwd_bytes[8*b +: 8] = l_data_r[8*b +: 8];
-        end else begin
-            vipt_fwd_mask[b]         = 1'b0;
-            vipt_fwd_bytes[8*b +: 8] = 8'h00;
-        end
+// Exact 6-input 1-LUT way-pair data merge directly from {vh_a, vh_b} with vh_a on Cyclone V's
+// fastest LUT6 pins (dataf=0.08ns, datae=0.22ns). .dont_touch("on") locks the atom directly
+// (NO (* keep *) on the output wire -> deletes 128 dummy buffer LUTs / -0.84ns & -64 ALMs!).
+wire [31:0] vipt_d01;
+wire [31:0] vipt_d23;
+(* keep *) wire [31:0] vipt_hi_w0 = vipt_resolve_phys_addr[2] ? rd_data0_e_r : rd_data0_o_r;
+(* keep *) wire [31:0] vipt_hi_w1 = vipt_resolve_phys_addr[2] ? rd_data1_e_r : rd_data1_o_r;
+(* keep *) wire [31:0] vipt_hi_w2 = vipt_resolve_phys_addr[2] ? rd_data2_e_r : rd_data2_o_r;
+(* keep *) wire [31:0] vipt_hi_w3 = vipt_resolve_phys_addr[2] ? rd_data3_e_r : rd_data3_o_r;
+wire [31:0] vipt_hi_d01;
+wire [31:0] vipt_hi_d23;
+`ifdef Z486_ALTERA
+genvar vd_b;
+generate
+    for (vd_b = 0; vd_b < 32; vd_b++) begin : gen_vipt_d_lut6
+        // F = (dataf & datad & datab) | (datae & datac & dataa) -> 64'hECA0_CC00_A0A0_0000
+        cyclonev_lcell_comb #(
+            .lut_mask(64'hECA0CC00A0A00000),
+            .dont_touch("on")
+        ) u_vipt_d01 (
+            .dataa(vipt_aln_w1[vd_b]),
+            .datab(vipt_aln_w0[vd_b]),
+            .datac(vh_b[1]),
+            .datad(vh_b[0]),
+            .datae(vh_a[1]),
+            .dataf(vh_a[0]),
+            .combout(vipt_d01[vd_b])
+        );
+        cyclonev_lcell_comb #(
+            .lut_mask(64'hECA0CC00A0A00000),
+            .dont_touch("on")
+        ) u_vipt_d23 (
+            .dataa(vipt_aln_w3[vd_b]),
+            .datab(vipt_aln_w2[vd_b]),
+            .datac(vh_b[3]),
+            .datad(vh_b[2]),
+            .datae(vh_a[3]),
+            .dataf(vh_a[2]),
+            .combout(vipt_d23[vd_b])
+        );
+        cyclonev_lcell_comb #(
+            .lut_mask(64'hECA0CC00A0A00000),
+            .dont_touch("on")
+        ) u_vipt_hi_d01 (
+            .dataa(vipt_hi_w1[vd_b]),
+            .datab(vipt_hi_w0[vd_b]),
+            .datac(vh_b[1]),
+            .datad(vh_b[0]),
+            .datae(vh_a[1]),
+            .dataf(vh_a[0]),
+            .combout(vipt_hi_d01[vd_b])
+        );
+        cyclonev_lcell_comb #(
+            .lut_mask(64'hECA0CC00A0A00000),
+            .dont_touch("on")
+        ) u_vipt_hi_d23 (
+            .dataa(vipt_hi_w3[vd_b]),
+            .datab(vipt_hi_w2[vd_b]),
+            .datac(vh_b[3]),
+            .datad(vh_b[2]),
+            .datae(vh_a[3]),
+            .dataf(vh_a[2]),
+            .combout(vipt_hi_d23[vd_b])
+        );
     end
-end
-logic [3:0] vipt_req_lo_be;
-always_comb begin
-    case (vipt_resolve_bytes)
-        3'd1:    vipt_req_lo_be = 4'h1 << vipt_resolve_phys_addr[1:0];
-        3'd2:    vipt_req_lo_be = 4'h3 << vipt_resolve_phys_addr[1:0];
-        default: vipt_req_lo_be = 4'hF << vipt_resolve_phys_addr[1:0];
-    endcase
-end
-// Check L-stage byte coverage directly off pure-FF l_be_r (severs vipt_w_off_match -> vipt_fwd_mask from vipt_rw_hazard!)
-wire vipt_l_all_fwd   = vipt_l_off_match && ((vipt_req_lo_be & ~l_be_r) == 4'h0);
-wire [BRAM_ADDR_BITS-1:0] vipt_dw0_bram = vipt_resolve_phys_addr[LINE_OFFSET_BITS+SET_BITS-1:BYTE_OFFSET_BITS];
-wire [BRAM_ADDR_BITS-1:0] vipt_dw1_bram = {vipt_resolve_phys_addr[LINE_OFFSET_BITS+SET_BITS-1:LINE_OFFSET_BITS],
-                                           vipt_resolve_phys_addr[LINE_OFFSET_BITS-1:BYTE_OFFSET_BITS] + 2'd1};
-wire vipt_rw_hazard = prev_w_dwr_r &&
-                      ((!vipt_l_all_fwd && (l_addr_dw_r[BRAM_ADDR_BITS-1:0] == vipt_dw0_bram)) ||
-                       (vipt_hi_needed && (l_addr_dw_r[BRAM_ADDR_BITS-1:0] == vipt_dw1_bram)));
+endgenerate
+`else
+assign vipt_d01    = ({32{vh_a[0] && vh_b[0]}} & vipt_aln_w0) | ({32{vh_a[1] && vh_b[1]}} & vipt_aln_w1);
+assign vipt_d23    = ({32{vh_a[2] && vh_b[2]}} & vipt_aln_w2) | ({32{vh_a[3] && vh_b[3]}} & vipt_aln_w3);
+assign vipt_hi_d01 = ({32{vh_a[0] && vh_b[0]}} & vipt_hi_w0)  | ({32{vh_a[1] && vh_b[1]}} & vipt_hi_w1);
+assign vipt_hi_d23 = ({32{vh_a[2] && vh_b[2]}} & vipt_hi_w2)  | ({32{vh_a[3] && vh_b[3]}} & vipt_hi_w3);
+`endif
+assign vipt_resolve_data_hi = vipt_hi_d01 | vipt_hi_d23;
+(* keep *) wire vipt_any_hit_p01 = (vh_a[0] && vh_b[0]) || (vh_a[1] && vh_b[1]);
+(* keep *) wire vipt_any_hit_p23 = (vh_a[2] && vh_b[2]) || (vh_a[3] && vh_b[3]);
+(* keep *) wire vipt_any_hit_k   = vipt_any_hit_p01 || vipt_any_hit_p23;
+// Full-cover {W, L} store-to-load forwarding + 1-cycle VIPT retry on partial overlap:
+// Uses ONE 32-bit byte shifter, ONE 20-bit PFN alias check, and a single 4-LUT merge into
+// vipt_d01 | vipt_d23 (saves ~90 ALMs vs 3-way byte merge & cuts ~2.5ns off S01 #2 / S03 #1!).
+wire vipt_is_xdw      = (vipt_resolve_be == 4'h0);
+wire vipt_w_off_match = !vipt_is_xdw && w_valid_r && !w_protect_r && !w_is_vga_r &&
+                        (w_addr_r[11:2] == vipt_resolve_phys_addr[11:2]);
+wire vipt_l_off_match = !vipt_is_xdw && l_valid_r && !l_is_vga_r &&
+                        (l_addr_dw_r[9:0] == vipt_resolve_phys_addr[11:2]);
+wire vipt_w_cov_ok    = ((vipt_resolve_be & ~w_be_r) == 4'h0);
+wire vipt_l_cov_ok    = ((vipt_resolve_be & ~l_be_r) == 4'h0);
+wire vipt_w_full      = vipt_w_off_match && vipt_w_cov_ok;
+wire vipt_l_full      = !vipt_w_off_match && vipt_l_off_match && vipt_l_cov_ok;
+wire vipt_wl_partial  = (vipt_w_off_match && !vipt_w_cov_ok) ||
+                        (!vipt_w_off_match && vipt_l_off_match && !vipt_l_cov_ok);
+(* keep *) wire vipt_stlf_hit_k = vipt_w_full || vipt_l_full;
+// Parallel 2-LUT 20-bit PFN alias comparators (off the serial vipt_w_off_match chain -> kills -0.670ns S03 / -0.629ns S04!)
+wire [19:0] vipt_w_pfn_xor = w_addr_r[31:12]    ^ vipt_resolve_phys_addr[31:12];
+wire [19:0] vipt_l_pfn_xor = l_addr_dw_r[29:10] ^ vipt_resolve_phys_addr[31:12];
+(* keep *) wire [6:0] vipt_w_pfn_nz7 = {
+    |vipt_w_pfn_xor[19:18], |vipt_w_pfn_xor[17:15], |vipt_w_pfn_xor[14:12],
+    |vipt_w_pfn_xor[11:9],  |vipt_w_pfn_xor[8:6],   |vipt_w_pfn_xor[5:3],
+    |vipt_w_pfn_xor[2:0]
+};
+(* keep *) wire [6:0] vipt_l_pfn_nz7 = {
+    |vipt_l_pfn_xor[19:18], |vipt_l_pfn_xor[17:15], |vipt_l_pfn_xor[14:12],
+    |vipt_l_pfn_xor[11:9],  |vipt_l_pfn_xor[8:6],   |vipt_l_pfn_xor[5:3],
+    |vipt_l_pfn_xor[2:0]
+};
+(* keep *) wire vipt_w_pfn_neq_k = |vipt_w_pfn_nz7;
+(* keep *) wire vipt_l_pfn_neq_k = |vipt_l_pfn_nz7;
+wire vipt_fwd_alias   = (vipt_w_full && vipt_w_pfn_neq_k) ||
+                        (vipt_l_full && vipt_l_pfn_neq_k);
+(* keep *) wire vipt_non_dev_k = (vipt_resolve_phys_addr[31:17] != 15'h5) &&
+                                 (vipt_resolve_phys_addr[31:22] != 10'h03E);
+wire [31:0] vipt_stlf_raw = vipt_w_off_match ? w_data_r : l_data_r;
+(* keep *) wire [31:0] vipt_stlf_data_k = vipt_stlf_raw >> {vipt_resolve_phys_addr[1:0], 3'b000};
+wire [BRAM_ADDR_BITS-1:0] vipt_dw0_bram = vipt_resolve_phys_addr[LINE_OFFSET_BITS+EFF_SET_BITS-1:BYTE_OFFSET_BITS];
+wire vipt_xdw_hazard  = vipt_is_xdw && ((w_valid_r && !w_protect_r && !w_is_vga_r) || (l_valid_r && !l_is_vga_r) || prev_w_dwr_r);
+wire vipt_rw_hazard   = (prev_w_dwr_r && !vipt_stlf_hit_k &&
+                         (l_addr_dw_r[BRAM_ADDR_BITS-1:0] == vipt_dw0_bram)) || vipt_xdw_hazard;
 wire lookup_rw_hazard = prev_w_dwr_r &&
                         (l_addr_dw_r[BRAM_ADDR_BITS-1:0] == {req_set_r, req_word_r});
 wire lookup_reread = (state == S_LOOKUP) && !req_uncacheable_r && lookup_rw_hazard;
-// Pre-align W/L store-to-load forward bytes/mask by addr[1:0] in parallel with vipt_hit_vec
-// (bytes pulled from hi_ram never hit W/L since vipt_fwd_alias defers any hi-dword match!).
-wire  [3:0] vipt_fwd_aln_mask  = vipt_fwd_mask  >> vipt_resolve_phys_addr[1:0];
-wire [31:0] vipt_fwd_aln_bytes = vipt_fwd_bytes >> {vipt_resolve_phys_addr[1:0], 3'b000};
-wire [31:0] vipt_aligned_data  = merge32(vipt_d01 | vipt_d23, vipt_fwd_aln_bytes, vipt_fwd_aln_mask);
-assign vipt_resolve_data = vipt_aligned_data;
-assign vipt_resolve_hit = vipt_resolve_valid && cache_enable &&
-                          !shared_resolve && !vipt_fwd_alias && !vipt_rw_hazard &&
-                          // Device pages (z486_pkg::is_device_page): VGA window
-                          // A0000-BFFFF and the SVGA linear framebuffer 0F800000.
-                          (vipt_resolve_phys_addr[31:17] != 15'h5) &&
-                          (vipt_resolve_phys_addr[31:22] != 10'h03E) &&
-                          vipt_any_hit_k;
+(* keep *) wire vipt_hit_qual_a_k = vipt_resolve_valid && cache_enable &&
+                                    !shared_resolve && !vipt_wl_partial && !vipt_rw_hazard && vipt_non_dev_k;
+assign vipt_resolve_data      = vipt_stlf_hit_k ? vipt_stlf_data_k : (vipt_d01 | vipt_d23);
+assign vipt_resolve_d01       = vipt_d01;
+assign vipt_resolve_d23       = vipt_d23;
+assign vipt_resolve_stlf_hit  = vipt_stlf_hit_k;
+assign vipt_resolve_stlf_data = vipt_stlf_data_k;
+assign vipt_resolve_hit = vipt_hit_qual_a_k && !vipt_fwd_alias && (vipt_stlf_hit_k || vipt_any_hit_p01 || vipt_any_hit_p23);
+// Pure-FF Stage-E legacy/REP VIPT hit check (uses e_vipt_phys_addr directly; ZERO fast_tlb / m_tlb_vpn_r!)
+wire [TAG_BITS-1:0] e_vipt_tag = e_vipt_phys_addr[TAG_MSB:TAG_LSB];
+wire e_vipt_tag_hit0 = !fill_probe_way_mask_r[0] && rd_valid0_r && (rd_tag0_r == e_vipt_tag);
+wire e_vipt_tag_hit1 = !fill_probe_way_mask_r[1] && rd_valid1_r && (rd_tag1_r == e_vipt_tag);
+wire e_vipt_tag_hit2 = !fill_probe_way_mask_r[2] && rd_valid2_r && (rd_tag2_r == e_vipt_tag);
+wire e_vipt_tag_hit3 = !fill_probe_way_mask_r[3] && rd_valid3_r && (rd_tag3_r == e_vipt_tag);
+wire e_vipt_shared   = ENABLE_SHARED_MAILBOX && (e_vipt_phys_addr[31:13] == 19'h67);
+wire e_vipt_non_dev  = (e_vipt_phys_addr[31:17] != 15'h5) && (e_vipt_phys_addr[31:22] != 10'h03E);
+wire e_vipt_is_xdw   = (e_vipt_be == 4'h0);
+wire e_vipt_wl_haz   = (w_valid_r && !w_protect_r && !w_is_vga_r &&
+                        (e_vipt_is_xdw || (w_addr_r[11:2] == e_vipt_phys_addr[11:2]))) ||
+                       (l_valid_r && !l_is_vga_r &&
+                        (e_vipt_is_xdw || (l_addr_dw_r[9:0] == e_vipt_phys_addr[11:2]))) ||
+                       (prev_w_dwr_r &&
+                        (e_vipt_is_xdw || (l_addr_dw_r[BRAM_ADDR_BITS-1:0] == e_vipt_phys_addr[LINE_OFFSET_BITS+EFF_SET_BITS-1:BYTE_OFFSET_BITS])));
+assign e_vipt_hit   = e_vipt_valid && cache_enable && !e_vipt_shared && !e_vipt_wl_haz && e_vipt_non_dev &&
+                      (e_vipt_tag_hit0 || e_vipt_tag_hit1 || e_vipt_tag_hit2 || e_vipt_tag_hit3);
+assign e_vipt_retry = e_vipt_valid && cache_enable && !e_vipt_shared && e_vipt_non_dev && e_vipt_wl_haz;
+// Pure-FF transient {W, L} partial/BRAM-RW retry pulse (ZERO PFN-alias / M10K tag dependence!)
+assign vipt_resolve_retry = vipt_resolve_valid && cache_enable &&
+                            !shared_resolve && vipt_non_dev_k &&
+                            (vipt_wl_partial || vipt_rw_hazard);
 // Fill straight from a direct-load probe miss: the probe's preread holds the
 // set's tags and PLRU and its translation is final, so the line is requested
 // without a CPU-port request and its second lookup. A probe that preread
 // during a fill may miss a line that fill has just installed, so it takes
 // the CPU port, whose lookup sees the installed tag.
 wire vipt_fill_start_now = vipt_resolve_valid && vipt_resolve_fill && cache_enable &&
-                           !shared_resolve && !vipt_fwd_alias &&
+                           !shared_resolve && !vipt_wl_partial && !vipt_fwd_alias &&
                            storeq_empty && !w_valid_r &&
-                           (vipt_resolve_phys_addr[31:17] != 15'h5) &&
-                           (vipt_resolve_phys_addr[31:22] != 10'h03E) &&
+                           vipt_non_dev_k &&
                            !vipt_any_hit_k && !probe_in_fill_r &&
                            (state == S_IDLE) && ready_r && !cpu_valid;
 assign vipt_fill_start = vipt_fill_start_now;
@@ -561,23 +675,19 @@ wire ready_when_idle = !reset;
 wire accept_rd = cpu_valid && !cpu_write && ready_r && (state == S_IDLE) && !reset;
 wire accept_wr = cpu_valid && cpu_write && wr_ready_r;
 wire [29:0] req_addr_dw = req_addr_r[31:2];
-wire [29:0] fill_addr_dw = {req_addr_r[31:4], fill_count};
-// The fill's last dword: the one before its first (word 0 unless wrapping).
-wire fill_last_word = LINE_WRAP ? ((fill_count + 1'b1) == fill_target_word)
-                                : (fill_count == {WORD_OFFSET_BITS{1'b1}});
+// The fill's last beat: wrapping qword (64b beats) or dword (32b legacy beats).
+wire fill_last_qword  = LINE_WRAP ? ((fill_qword + 1'b1) == fill_target_qword)
+                                  : (&fill_qword);
+wire fill_last_word32 = LINE_WRAP ? ((fill_count + 1'b1) == {fill_target_qword, 1'b0})
+                                  : (&fill_count);
 logic [31:0] lookup_forward_data;
-logic [31:0] fill_word_data;
 logic [31:0] bypass_forward_data;
-logic [31:0] wide_target_word_data;
-wire  [31:0] fill_src_word = wide_fill_install
-                           ? wide_fill_line[{fill_count, 5'b0} +: 32]
-                           : mem_dout;
-wire  [31:0] wide_target_raw = mem_line_dout[{fill_target_word, 5'b0} +: 32];
 wire lookup_read_hit_now = (state == S_LOOKUP) && req_valid_r &&
                            !req_uncacheable_r && !lookup_rw_hazard && lookup_hit;
 
-assign cpu_dout = lookup_read_hit_now ? lookup_forward_data : dout_r;
-assign cpu_resp_valid = lookup_read_hit_now || resp_valid_r;
+// Register cold CPU-port S_LOOKUP hits into dout_r/resp_valid_r (severs lookup_hit_vec from bus_unit -> mmu|ardata_r!)
+assign cpu_dout = dout_r;
+assign cpu_resp_valid = resp_valid_r;
 
 // Uncacheable reads cannot bypass posted stores.  Besides preserving normal
 // memory ordering, VGA reads depend on all earlier planar writes being visible.
@@ -606,20 +716,19 @@ wire [STOREQ_CNT_BITS-1:0] storeq_count_next =
 wire [STOREQ_CNT_BITS-1:0] storeq_vga_cnt_next =
     storeq_vga_cnt + {{(STOREQ_CNT_BITS-1){1'b0}}, (w_push_new && w_is_vga_r)}
                    - {{(STOREQ_CNT_BITS-1){1'b0}}, (wr_drain_pop && sq_tail_vga)};
-// Registered-only capacity check (zero cpu_valid / TLB / address dependency!):
-// if wr_ready_r is 1 this cycle, a new store may enter W for next cycle, so
-// require <= DEPTH-2; if wr_ready_r is 0, W next cycle is empty, so <= DEPTH-1.
+// Pure-internal registered capacity check (zero mem_ready / bus_unit ext_addr_r dependency ->
+// kills ext_addr_r -> wr_ready_cpu_r -1.34ns S1 / -0.69ns S5!):
+wire [STOREQ_CNT_BITS-1:0] storeq_count_push_only =
+    storeq_count + {{(STOREQ_CNT_BITS-1){1'b0}}, w_push_new};
 wire wr_room_next = wr_ready_r
-                  ? (storeq_count_next <= STOREQ_CNT_BITS'(STOREQ_DEPTH - 2))
-                  : (storeq_count_next <= STOREQ_CNT_BITS'(STOREQ_DEPTH - 1));
+                  ? (storeq_count_push_only <= STOREQ_CNT_BITS'(STOREQ_DEPTH - 2))
+                  : (storeq_count_push_only <= STOREQ_CNT_BITS'(STOREQ_DEPTH - 1));
 wire wr_ready_when_idle = !reset && wr_room_next && !store_patch_busy;
 
 // S_FILL and S_BYPASS_WAIT drain storeq before issuing memory reads, and S_LOOKUP hits
 // see all prior cached stores already committed into L1D RAM (modulo lookup_rw_hazard).
 assign lookup_forward_data   = lookup_way_data;
-assign fill_word_data        = fill_src_word;
 assign bypass_forward_data   = mem_dout;
-assign wide_target_word_data = wide_target_raw;
 
 // Preread runs on every ready idle cycle, with no cpu_valid/TLB gating: when
 // no request is accepted the preread results are garbage that S_LOOKUP never
@@ -627,25 +736,53 @@ assign wide_target_word_data = wide_target_raw;
 // the wide rd_*_r register enables.
 wire idle_preread = (state == S_IDLE) && ready_r;
 wire fill_probe_open = (state == S_FILL) && fill_target_returned;
-assign vipt_probe_ready = idle_preread || fill_probe_open;
+// Pure-FF VIPT probe ready (severs 119-fanout state.S_FILL from ag_to_e_fire -> ex_dec_r!)
+assign vipt_probe_ready = ready_r || fill_target_returned;
 wire vipt_probe_fire = vipt_probe_valid &&
-                       (idle_preread || fill_probe_open) &&
+                       vipt_probe_ready &&
                        !cpu_preread_priority;
 assign vipt_probe_accepted        = vipt_probe_fire;
 assign vipt_probe_direct_accepted = vipt_probe_fire;
-wire [SET_BITS-1:0] preread_set =
-    lookup_reread   ? req_set_r      :
-    vipt_probe_fire ? vipt_probe_set : cpu_preread_set;
-wire [WORD_OFFSET_BITS-1:0] preread_word =
-    lookup_reread   ? req_word_r      :
-    vipt_probe_fire ? vipt_probe_word : cpu_preread_word;
-wire [BANK_ADDR_BITS-1:0] preread_even_addr = {preread_set, preread_word[1] | preread_word[0]};
-wire [BANK_ADDR_BITS-1:0] preread_odd_addr  = {preread_set, preread_word[1]};
+(* keep *) wire                     l1_use_vipt_pr_k   = !lookup_reread && vipt_probe_fire;
+(* keep *) wire [EFF_SET_BITS-1:0]  l1_non_vipt_set_k  = lookup_reread ? req_set_r  : cpu_preread_set;
+wire [WORD_OFFSET_BITS-1:0]         l1_non_vipt_word_w = lookup_reread ? req_word_r : cpu_preread_word;
+(* keep *) wire [QWORD_OFFSET_BITS-1:0] l1_non_vipt_even_q_k =
+    l1_non_vipt_word_w[WORD_OFFSET_BITS-1:1] + {{(QWORD_OFFSET_BITS-1){1'b0}}, l1_non_vipt_word_w[0]};
+(* keep *) wire [QWORD_OFFSET_BITS-1:0] l1_non_vipt_odd_q_k =
+    l1_non_vipt_word_w[WORD_OFFSET_BITS-1:1];
+wire [EFF_SET_BITS-1:0]     preread_set  = l1_use_vipt_pr_k ? vipt_probe_set  : l1_non_vipt_set_k;
+wire [WORD_OFFSET_BITS-1:0] preread_word = l1_use_vipt_pr_k ? vipt_probe_word : l1_non_vipt_word_w;
+wire [QWORD_OFFSET_BITS-1:0] pr_even_q;
+generate
+    if (WORD_OFFSET_BITS == 4) begin : gen_pr_even_q4
+        // Explicit 1-LUT-per-bit carryless mux+increment (replaces 4-6 serial LUTs Add7 = -4.0ns!)
+        assign pr_even_q[0] = l1_use_vipt_pr_k ? (vipt_probe_word[1] ^ vipt_probe_word[0])
+                                               : l1_non_vipt_even_q_k[0];
+        assign pr_even_q[1] = l1_use_vipt_pr_k ? (vipt_probe_word[2] ^ (vipt_probe_word[1] & vipt_probe_word[0]))
+                                               : l1_non_vipt_even_q_k[1];
+        assign pr_even_q[2] = l1_use_vipt_pr_k ? (vipt_probe_word[3] ^ (vipt_probe_word[2] & vipt_probe_word[1] & vipt_probe_word[0]))
+                                               : l1_non_vipt_even_q_k[2];
+    end else begin : gen_pr_even_q_gen
+        assign pr_even_q = l1_use_vipt_pr_k
+                         ? (vipt_probe_word[WORD_OFFSET_BITS-1:1] + {{(QWORD_OFFSET_BITS-1){1'b0}}, vipt_probe_word[0]})
+                         : l1_non_vipt_even_q_k;
+    end
+endgenerate
+wire [QWORD_OFFSET_BITS-1:0] pr_odd_q = l1_use_vipt_pr_k ? vipt_probe_word[WORD_OFFSET_BITS-1:1] : l1_non_vipt_odd_q_k;
+wire [BANK_ADDR_BITS-1:0] preread_even_addr = {preread_set, pr_even_q};
+wire [BANK_ADDR_BITS-1:0] preread_odd_addr  = {preread_set, pr_odd_q};
+// Split M10K portbaddr drivers into way-pairs (cuts fanout 8-21 -> 2-4 per M10K column!)
+(* keep *) wire [EFF_SET_BITS-1:0]   preread_set_01       = preread_set;
+(* keep *) wire [EFF_SET_BITS-1:0]   preread_set_23       = preread_set;
+(* keep *) wire [BANK_ADDR_BITS-1:0] preread_even_addr_01 = preread_even_addr;
+(* keep *) wire [BANK_ADDR_BITS-1:0] preread_even_addr_23 = preread_even_addr;
+(* keep *) wire [BANK_ADDR_BITS-1:0] preread_odd_addr_01  = preread_odd_addr;
+(* keep *) wire [BANK_ADDR_BITS-1:0] preread_odd_addr_23  = preread_odd_addr;
 
 // W-stage store tag check (from Read Port 1 st_tag_way0..3) and native
 // byte-enabled L1D data RAM Write Port B.
 wire [TAG_BITS-1:0]         w_tag       = w_addr_r[TAG_MSB:TAG_LSB];
-wire [SET_BITS-1:0]         w_set       = w_addr_r[SET_MSB:SET_LSB];
+wire [EFF_SET_BITS-1:0]     w_set       = w_addr_r[SET_MSB:SET_LSB];
 wire [WORD_OFFSET_BITS-1:0] w_word      = w_addr_r[LINE_OFFSET_BITS-1:BYTE_OFFSET_BITS];
 wire [BRAM_ADDR_BITS-1:0]   w_bram_addr = {w_set, w_word};
 wire w_snoop_hit = w_snoop_cfl_r || (snoop_valid_r && (snoop_set_r == w_set));
@@ -659,8 +796,9 @@ wire       w_hit        = |w_hit_vec;
 wire [1:0] w_hit_way    = way_encode(w_hit_vec);
 // A store that hits patches the line even while cache_enable is 0, keeping L1D coherent.
 wire       w_data_write = w_valid_r && !w_protect_r && !w_is_vga_r && w_hit;
-wire       data_fill_write = (state == S_FILL) &&
-                             (mem_resp_valid || wide_fill_install);
+wire       fill64_write = (state == S_FILL) && mem_line_resp_valid;
+wire       fill32_write = (state == S_FILL) && !mem_line_resp_valid && mem_resp_valid;
+wire       data_fill_write = fill64_write || fill32_write;
 wire [1:0] data_write_way  = w_data_write ? w_hit_way : fill_way;
 wire [3:0] data_write_be   = w_data_write ? w_be_r    : 4'hF;
 wire       data_write_en   = w_data_write || data_fill_write;
@@ -668,27 +806,30 @@ wire [3:0] way0_we = (data_write_en && (data_write_way == 2'd0)) ? data_write_be
 wire [3:0] way1_we = (data_write_en && (data_write_way == 2'd1)) ? data_write_be : 4'h0;
 wire [3:0] way2_we = (data_write_en && (data_write_way == 2'd2)) ? data_write_be : 4'h0;
 wire [3:0] way3_we = (data_write_en && (data_write_way == 2'd3)) ? data_write_be : 4'h0;
-wire [BRAM_ADDR_BITS-1:0] data_write_addr  = w_data_write ? w_bram_addr : {fill_set, fill_count};
+wire [BRAM_ADDR_BITS-1:0] data_write_addr      = w_data_write ? w_bram_addr : {fill_set, fill_count};
 wire [BANK_ADDR_BITS-1:0] data_write_bank_addr = data_write_addr[BRAM_ADDR_BITS-1:1];
 wire                      data_write_is_odd    = data_write_addr[0];
-wire [3:0] way0_e_we = !data_write_is_odd ? way0_we : 4'h0;
-wire [3:0] way1_e_we = !data_write_is_odd ? way1_we : 4'h0;
-wire [3:0] way2_e_we = !data_write_is_odd ? way2_we : 4'h0;
-wire [3:0] way3_e_we = !data_write_is_odd ? way3_we : 4'h0;
-wire [3:0] way0_o_we =  data_write_is_odd ? way0_we : 4'h0;
-wire [3:0] way1_o_we =  data_write_is_odd ? way1_we : 4'h0;
-wire [3:0] way2_o_we =  data_write_is_odd ? way2_we : 4'h0;
-wire [3:0] way3_o_we =  data_write_is_odd ? way3_we : 4'h0;
-wire [31:0]               data_write_value = w_data_write ? w_data_r    : fill_word_data;
+wire [3:0] way0_e_we = (fill64_write || !data_write_is_odd) ? way0_we : 4'h0;
+wire [3:0] way1_e_we = (fill64_write || !data_write_is_odd) ? way1_we : 4'h0;
+wire [3:0] way2_e_we = (fill64_write || !data_write_is_odd) ? way2_we : 4'h0;
+wire [3:0] way3_e_we = (fill64_write || !data_write_is_odd) ? way3_we : 4'h0;
+wire [3:0] way0_o_we = (fill64_write ||  data_write_is_odd) ? way0_we : 4'h0;
+wire [3:0] way1_o_we = (fill64_write ||  data_write_is_odd) ? way1_we : 4'h0;
+wire [3:0] way2_o_we = (fill64_write ||  data_write_is_odd) ? way2_we : 4'h0;
+wire [3:0] way3_o_we = (fill64_write ||  data_write_is_odd) ? way3_we : 4'h0;
+wire [31:0] data_write_e_val = w_data_write ? w_data_r : (fill64_write ? mem_line_dout[31:0]  : mem_dout);
+wire [31:0] data_write_o_val = w_data_write ? w_data_r : (fill64_write ? mem_line_dout[63:32] : mem_dout);
+
+wire [3:0] probe_way_mask_nxt =
+    ((snoop_valid_r && (vipt_probe_set == snoop_set_r)) ? 4'hF : 4'h0) |
+    ((fill_probe_open && (vipt_probe_set == fill_set)) ? (4'h1 << fill_way) : 4'h0);
 
 always_ff @(posedge clk) begin
     if (reset) begin
         fill_probe_way_mask_r <= 4'h0;
-        fill_probe_set_r      <= {SET_BITS{1'b0}};
         probe_in_fill_r       <= 1'b0;
     end else if (vipt_probe_fire) begin
-        fill_probe_way_mask_r <= fill_probe_open ? (4'h1 << fill_way) : 4'h0;
-        fill_probe_set_r      <= fill_set;
+        fill_probe_way_mask_r <= probe_way_mask_nxt;
         probe_in_fill_r       <= fill_probe_open;
     end else if (idle_preread) begin
         fill_probe_way_mask_r <= 4'h0;
@@ -702,8 +843,7 @@ always_ff @(posedge clk) begin
     if (reset)
         ref_fill_probe_mask_r <= 4'h0;
     else if (vipt_probe_fire)
-        ref_fill_probe_mask_r <= (fill_probe_open && (vipt_probe_set == fill_set))
-                               ? (4'h1 << fill_way) : 4'h0;
+        ref_fill_probe_mask_r <= probe_way_mask_nxt;
     else if (idle_preread)
         ref_fill_probe_mask_r <= 4'h0;
 end
@@ -716,11 +856,10 @@ always_ff @(posedge clk)
 // process. Quartus 17 will not infer a block RAM when the packed valid bit is
 // written from the snoop, reset-init, and fill branches of the cache FSM.
 wire tag_fill_write = (state == S_FILL) &&
-                      (mem_resp_valid || wide_fill_install) &&
-                      fill_last_word;
+                      ((fill64_write && fill_last_qword) || (fill32_write && fill_last_word32));
 wire tag_clear_all = (state == S_RESET_INIT) || snoop_valid_r;
-wire [SET_BITS-1:0] tag_clear_set = (state == S_RESET_INIT) ?
-                                    init_set : snoop_set_r;
+wire [EFF_SET_BITS-1:0] tag_clear_set = (state == S_RESET_INIT) ?
+                                        init_set : snoop_set_r;
 wire [TAG_RAM_BITS-1:0] tag_fill_entry =
     {{(TAG_RAM_BITS-TAG_BITS-1){1'b0}}, 1'b1, fill_tag};
 wire tag_fill_way0 = tag_fill_write && (fill_way == 2'd0);
@@ -731,30 +870,28 @@ wire tag_fill_way3 = tag_fill_write && (fill_way == 2'd3);
 // Single-process PLRU write port so Quartus infers 1 M10K instead of FFs + 256:1 muxes.
 wire plru_init_we   = (state == S_RESET_INIT);
 wire plru_lookup_we = (state == S_LOOKUP) && !req_uncacheable_r && lookup_hit;
-wire plru_fill_we   = (state == S_FILL) &&
-                      ((wide_fill_install && fill_last_word) ||
-                       (!wide_fill_install && !mem_line_resp_valid && mem_resp_valid && fill_last_word));
+wire plru_fill_we   = tag_fill_write;
 wire plru_we        = !reset && (plru_init_we || plru_lookup_we || plru_fill_we);
-wire [SET_BITS-1:0] plru_waddr = plru_init_we   ? init_set :
-                                 plru_lookup_we ? req_set_r : fill_set;
+wire [EFF_SET_BITS-1:0] plru_waddr = plru_init_we   ? init_set :
+                                     plru_lookup_we ? req_set_r : fill_set;
 wire [2:0]          plru_wdata = plru_init_we   ? 3'b000 :
                                  plru_lookup_we ? plru_update(rd_plru_r, lookup_way) :
                                                   plru_update(fill_plru_r, fill_way);
 
 always_ff @(posedge clk) begin
     if (idle_preread || vipt_probe_fire || lookup_reread) begin
-        rd_tag_entry0_r <= tag_way0[preread_set];
-        rd_tag_entry1_r <= tag_way1[preread_set];
-        rd_tag_entry2_r <= tag_way2[preread_set];
-        rd_tag_entry3_r <= tag_way3[preread_set];
-        rd_data0_e_r <= data_way0_e[preread_even_addr];
-        rd_data1_e_r <= data_way1_e[preread_even_addr];
-        rd_data2_e_r <= data_way2_e[preread_even_addr];
-        rd_data3_e_r <= data_way3_e[preread_even_addr];
-        rd_data0_o_r <= data_way0_o[preread_odd_addr];
-        rd_data1_o_r <= data_way1_o[preread_odd_addr];
-        rd_data2_o_r <= data_way2_o[preread_odd_addr];
-        rd_data3_o_r <= data_way3_o[preread_odd_addr];
+        rd_tag_entry0_r <= tag_way0[preread_set_01];
+        rd_tag_entry1_r <= tag_way1[preread_set_01];
+        rd_tag_entry2_r <= tag_way2[preread_set_23];
+        rd_tag_entry3_r <= tag_way3[preread_set_23];
+        rd_data0_e_r <= data_way0_e[preread_even_addr_01];
+        rd_data1_e_r <= data_way1_e[preread_even_addr_01];
+        rd_data2_e_r <= data_way2_e[preread_even_addr_23];
+        rd_data3_e_r <= data_way3_e[preread_even_addr_23];
+        rd_data0_o_r <= data_way0_o[preread_odd_addr_01];
+        rd_data1_o_r <= data_way1_o[preread_odd_addr_01];
+        rd_data2_o_r <= data_way2_o[preread_odd_addr_23];
+        rd_data3_o_r <= data_way3_o[preread_odd_addr_23];
         // synthesis translate_off
         // Model Cyclone V M10K READ_DURING_WRITE_MODE_MIXED_PORTS = DONT_CARE
         // (no_rw_check): same-cycle Port-A write + Port-B read to the same
@@ -767,54 +904,62 @@ always_ff @(posedge clk) begin
         if ((|way1_o_we) && (data_write_bank_addr == preread_odd_addr))  rd_data1_o_r <= 32'hFFFF_FFFF;
         if ((|way2_o_we) && (data_write_bank_addr == preread_odd_addr))  rd_data2_o_r <= 32'hFFFF_FFFF;
         if ((|way3_o_we) && (data_write_bank_addr == preread_odd_addr))  rd_data3_o_r <= 32'hFFFF_FFFF;
+        if ((tag_clear_all || tag_fill_way0) && ((tag_fill_way0 ? fill_set : tag_clear_set) == preread_set))
+            rd_tag_entry0_r <= {TAG_RAM_BITS{1'b1}};
+        if ((tag_clear_all || tag_fill_way1) && ((tag_fill_way1 ? fill_set : tag_clear_set) == preread_set))
+            rd_tag_entry1_r <= {TAG_RAM_BITS{1'b1}};
+        if ((tag_clear_all || tag_fill_way2) && ((tag_fill_way2 ? fill_set : tag_clear_set) == preread_set))
+            rd_tag_entry2_r <= {TAG_RAM_BITS{1'b1}};
+        if ((tag_clear_all || tag_fill_way3) && ((tag_fill_way3 ? fill_set : tag_clear_set) == preread_set))
+            rd_tag_entry3_r <= {TAG_RAM_BITS{1'b1}};
         // synthesis translate_on
         rd_plru_r <= plru_set[preread_set];
     end
 
 `ifdef Z486_XILINX
     for (int b = 0; b < 4; b++) begin
-        if (way0_e_we[b]) data_way0_e[data_write_bank_addr][8*b +: 8] <= data_write_value[8*b +: 8];
-        if (way1_e_we[b]) data_way1_e[data_write_bank_addr][8*b +: 8] <= data_write_value[8*b +: 8];
-        if (way2_e_we[b]) data_way2_e[data_write_bank_addr][8*b +: 8] <= data_write_value[8*b +: 8];
-        if (way3_e_we[b]) data_way3_e[data_write_bank_addr][8*b +: 8] <= data_write_value[8*b +: 8];
-        if (way0_o_we[b]) data_way0_o[data_write_bank_addr][8*b +: 8] <= data_write_value[8*b +: 8];
-        if (way1_o_we[b]) data_way1_o[data_write_bank_addr][8*b +: 8] <= data_write_value[8*b +: 8];
-        if (way2_o_we[b]) data_way2_o[data_write_bank_addr][8*b +: 8] <= data_write_value[8*b +: 8];
-        if (way3_o_we[b]) data_way3_o[data_write_bank_addr][8*b +: 8] <= data_write_value[8*b +: 8];
+        if (way0_e_we[b]) data_way0_e[data_write_bank_addr][8*b +: 8] <= data_write_e_val[8*b +: 8];
+        if (way1_e_we[b]) data_way1_e[data_write_bank_addr][8*b +: 8] <= data_write_e_val[8*b +: 8];
+        if (way2_e_we[b]) data_way2_e[data_write_bank_addr][8*b +: 8] <= data_write_e_val[8*b +: 8];
+        if (way3_e_we[b]) data_way3_e[data_write_bank_addr][8*b +: 8] <= data_write_e_val[8*b +: 8];
+        if (way0_o_we[b]) data_way0_o[data_write_bank_addr][8*b +: 8] <= data_write_o_val[8*b +: 8];
+        if (way1_o_we[b]) data_way1_o[data_write_bank_addr][8*b +: 8] <= data_write_o_val[8*b +: 8];
+        if (way2_o_we[b]) data_way2_o[data_write_bank_addr][8*b +: 8] <= data_write_o_val[8*b +: 8];
+        if (way3_o_we[b]) data_way3_o[data_write_bank_addr][8*b +: 8] <= data_write_o_val[8*b +: 8];
     end
 `else
-    if (way0_e_we[0]) data_way0_e[data_write_bank_addr][0] <= data_write_value[7:0];
-    if (way0_e_we[1]) data_way0_e[data_write_bank_addr][1] <= data_write_value[15:8];
-    if (way0_e_we[2]) data_way0_e[data_write_bank_addr][2] <= data_write_value[23:16];
-    if (way0_e_we[3]) data_way0_e[data_write_bank_addr][3] <= data_write_value[31:24];
-    if (way1_e_we[0]) data_way1_e[data_write_bank_addr][0] <= data_write_value[7:0];
-    if (way1_e_we[1]) data_way1_e[data_write_bank_addr][1] <= data_write_value[15:8];
-    if (way1_e_we[2]) data_way1_e[data_write_bank_addr][2] <= data_write_value[23:16];
-    if (way1_e_we[3]) data_way1_e[data_write_bank_addr][3] <= data_write_value[31:24];
-    if (way2_e_we[0]) data_way2_e[data_write_bank_addr][0] <= data_write_value[7:0];
-    if (way2_e_we[1]) data_way2_e[data_write_bank_addr][1] <= data_write_value[15:8];
-    if (way2_e_we[2]) data_way2_e[data_write_bank_addr][2] <= data_write_value[23:16];
-    if (way2_e_we[3]) data_way2_e[data_write_bank_addr][3] <= data_write_value[31:24];
-    if (way3_e_we[0]) data_way3_e[data_write_bank_addr][0] <= data_write_value[7:0];
-    if (way3_e_we[1]) data_way3_e[data_write_bank_addr][1] <= data_write_value[15:8];
-    if (way3_e_we[2]) data_way3_e[data_write_bank_addr][2] <= data_write_value[23:16];
-    if (way3_e_we[3]) data_way3_e[data_write_bank_addr][3] <= data_write_value[31:24];
-    if (way0_o_we[0]) data_way0_o[data_write_bank_addr][0] <= data_write_value[7:0];
-    if (way0_o_we[1]) data_way0_o[data_write_bank_addr][1] <= data_write_value[15:8];
-    if (way0_o_we[2]) data_way0_o[data_write_bank_addr][2] <= data_write_value[23:16];
-    if (way0_o_we[3]) data_way0_o[data_write_bank_addr][3] <= data_write_value[31:24];
-    if (way1_o_we[0]) data_way1_o[data_write_bank_addr][0] <= data_write_value[7:0];
-    if (way1_o_we[1]) data_way1_o[data_write_bank_addr][1] <= data_write_value[15:8];
-    if (way1_o_we[2]) data_way1_o[data_write_bank_addr][2] <= data_write_value[23:16];
-    if (way1_o_we[3]) data_way1_o[data_write_bank_addr][3] <= data_write_value[31:24];
-    if (way2_o_we[0]) data_way2_o[data_write_bank_addr][0] <= data_write_value[7:0];
-    if (way2_o_we[1]) data_way2_o[data_write_bank_addr][1] <= data_write_value[15:8];
-    if (way2_o_we[2]) data_way2_o[data_write_bank_addr][2] <= data_write_value[23:16];
-    if (way2_o_we[3]) data_way2_o[data_write_bank_addr][3] <= data_write_value[31:24];
-    if (way3_o_we[0]) data_way3_o[data_write_bank_addr][0] <= data_write_value[7:0];
-    if (way3_o_we[1]) data_way3_o[data_write_bank_addr][1] <= data_write_value[15:8];
-    if (way3_o_we[2]) data_way3_o[data_write_bank_addr][2] <= data_write_value[23:16];
-    if (way3_o_we[3]) data_way3_o[data_write_bank_addr][3] <= data_write_value[31:24];
+    if (way0_e_we[0]) data_way0_e[data_write_bank_addr][0] <= data_write_e_val[7:0];
+    if (way0_e_we[1]) data_way0_e[data_write_bank_addr][1] <= data_write_e_val[15:8];
+    if (way0_e_we[2]) data_way0_e[data_write_bank_addr][2] <= data_write_e_val[23:16];
+    if (way0_e_we[3]) data_way0_e[data_write_bank_addr][3] <= data_write_e_val[31:24];
+    if (way1_e_we[0]) data_way1_e[data_write_bank_addr][0] <= data_write_e_val[7:0];
+    if (way1_e_we[1]) data_way1_e[data_write_bank_addr][1] <= data_write_e_val[15:8];
+    if (way1_e_we[2]) data_way1_e[data_write_bank_addr][2] <= data_write_e_val[23:16];
+    if (way1_e_we[3]) data_way1_e[data_write_bank_addr][3] <= data_write_e_val[31:24];
+    if (way2_e_we[0]) data_way2_e[data_write_bank_addr][0] <= data_write_e_val[7:0];
+    if (way2_e_we[1]) data_way2_e[data_write_bank_addr][1] <= data_write_e_val[15:8];
+    if (way2_e_we[2]) data_way2_e[data_write_bank_addr][2] <= data_write_e_val[23:16];
+    if (way2_e_we[3]) data_way2_e[data_write_bank_addr][3] <= data_write_e_val[31:24];
+    if (way3_e_we[0]) data_way3_e[data_write_bank_addr][0] <= data_write_e_val[7:0];
+    if (way3_e_we[1]) data_way3_e[data_write_bank_addr][1] <= data_write_e_val[15:8];
+    if (way3_e_we[2]) data_way3_e[data_write_bank_addr][2] <= data_write_e_val[23:16];
+    if (way3_e_we[3]) data_way3_e[data_write_bank_addr][3] <= data_write_e_val[31:24];
+    if (way0_o_we[0]) data_way0_o[data_write_bank_addr][0] <= data_write_o_val[7:0];
+    if (way0_o_we[1]) data_way0_o[data_write_bank_addr][1] <= data_write_o_val[15:8];
+    if (way0_o_we[2]) data_way0_o[data_write_bank_addr][2] <= data_write_o_val[23:16];
+    if (way0_o_we[3]) data_way0_o[data_write_bank_addr][3] <= data_write_o_val[31:24];
+    if (way1_o_we[0]) data_way1_o[data_write_bank_addr][0] <= data_write_o_val[7:0];
+    if (way1_o_we[1]) data_way1_o[data_write_bank_addr][1] <= data_write_o_val[15:8];
+    if (way1_o_we[2]) data_way1_o[data_write_bank_addr][2] <= data_write_o_val[23:16];
+    if (way1_o_we[3]) data_way1_o[data_write_bank_addr][3] <= data_write_o_val[31:24];
+    if (way2_o_we[0]) data_way2_o[data_write_bank_addr][0] <= data_write_o_val[7:0];
+    if (way2_o_we[1]) data_way2_o[data_write_bank_addr][1] <= data_write_o_val[15:8];
+    if (way2_o_we[2]) data_way2_o[data_write_bank_addr][2] <= data_write_o_val[23:16];
+    if (way2_o_we[3]) data_way2_o[data_write_bank_addr][3] <= data_write_o_val[31:24];
+    if (way3_o_we[0]) data_way3_o[data_write_bank_addr][0] <= data_write_o_val[7:0];
+    if (way3_o_we[1]) data_way3_o[data_write_bank_addr][1] <= data_write_o_val[15:8];
+    if (way3_o_we[2]) data_way3_o[data_write_bank_addr][2] <= data_write_o_val[23:16];
+    if (way3_o_we[3]) data_way3_o[data_write_bank_addr][3] <= data_write_o_val[31:24];
 `endif
 
     if (tag_clear_all || tag_fill_way0)
@@ -855,54 +1000,101 @@ always_ff @(posedge clk) begin
             tag_fill_way3 ? tag_fill_entry : '0;
 end
 
+// Reset-free guarded data payload FFs (~370 FFs: W/L/SQ shadows, wide_fill_line, dout_r, req_addr_r, snoop_set_r):
+// All guarded by reset-cleared valid/state bits -> saves ~110 ALMs and eliminates sclr muxes off w_data_r!
+always_ff @(posedge clk) begin
+    if (snoop_valid)
+        snoop_set_r <= snoop_set;
+    if (w_has_store) begin
+        l_addr_dw_r <= w_addr_r[31:2];
+        l_data_r    <= w_data_r;
+        l_be_r      <= w_be_r;
+        storeq_mem[w_merge_ok ? storeq_prev : storeq_head] <=
+            w_merge_ok ? {1'b0, sq_last_addr_r, sq_last_be_r | w_be_r, merge32(sq_last_data_r, w_data_r, w_be_r)}
+                       : {w_is_vga_r, w_addr_r[31:2], w_be_r, w_data_r};
+        if (w_merge_ok) begin
+            sq_last_data_r <= merge32(sq_last_data_r, w_data_r, w_be_r);
+            sq_last_be_r   <= sq_last_be_r | w_be_r;
+        end else begin
+            sq_last_addr_r <= w_addr_r[31:2];
+            sq_last_data_r <= w_data_r;
+            sq_last_be_r   <= w_be_r;
+        end
+    end
+    if (wr_ready_r) begin
+        w_addr_r      <= cpu_addr;
+        w_data_r      <= cpu_din;
+        w_be_r        <= cpu_be;
+        w_uncache_r   <= request_uncacheable;
+        w_is_vga_r    <= vga_or_lfb_request;
+        w_protect_r   <= cpu_protect_write;
+        w_snoop_cfl_r <= snoop_valid_r && (snoop_set_r == cpu_set);
+    end
+    if (state == S_IDLE) begin
+        if (ready_r) begin
+            req_addr_r        <= cpu_addr;
+            req_be_r          <= cpu_be;
+            req_uncacheable_r <= request_uncacheable;
+            rd_snoop_cfl_r    <= snoop_valid_r && (snoop_set_r == cpu_preread_set);
+        end
+        if (!accept_rd && vipt_fill_start_now) begin
+            req_addr_r <= vipt_resolve_phys_addr;
+        end
+    end else if (state == S_LOOKUP) begin
+        if (lookup_reread)
+            rd_snoop_cfl_r <= snoop_valid_r && (snoop_set_r == req_set_r);
+        if (!req_uncacheable_r && !lookup_rw_hazard && lookup_hit) begin
+            dout_r <= lookup_forward_data;
+        end
+    end else if (state == S_FILL) begin
+        if (mem_line_resp_valid && (fill_qword == fill_target_qword) && !fill_target_returned) begin
+            dout_r <= req_word_r[0] ? mem_line_dout[63:32] : mem_line_dout[31:0];
+        end else if (!mem_line_resp_valid && mem_resp_valid && (fill_count == fill_target_word) && !fill_target_returned) begin
+            dout_r <= mem_dout;
+        end
+    end else if (state == S_BYPASS_WAIT) begin
+        if (mem_resp_valid) begin
+            dout_r <= bypass_forward_data;
+        end
+    end
+end
+
 always_ff @(posedge clk) begin
     if (reset) begin
         state <= S_RESET_INIT;
-        init_set <= {SET_BITS{1'b0}};
+        init_set <= {EFF_SET_BITS{1'b0}};
         req_valid_r <= 1'b0;
         ready_r <= 1'b0;
         wr_ready_r <= 1'b0;
+        wr_ready_cpu_r <= 1'b0;
+        fill_store_ok_r <= 1'b0;
         w_valid_r <= 1'b0;
-        w_addr_r <= 32'h0;
-        w_data_r <= 32'h0;
-        w_be_r <= 4'h0;
-        w_uncache_r <= 1'b0;
-        w_is_vga_r <= 1'b0;
-        w_protect_r <= 1'b0;
-        w_snoop_cfl_r <= 1'b0;
         l_valid_r <= 1'b0;
         l_is_vga_r <= 1'b0;
         prev_w_dwr_r <= 1'b0;
-        l_addr_dw_r <= 30'h0;
-        l_data_r <= 32'h0;
-        l_be_r <= 4'h0;
         resp_valid_r <= 1'b0;
-        dout_r <= 32'h0;
         mem_valid_r <= 1'b0;
         storeq_head <= {STOREQ_IDX_BITS{1'b0}};
         storeq_tail <= {STOREQ_IDX_BITS{1'b0}};
         storeq_count <= {STOREQ_CNT_BITS{1'b0}};
         storeq_vga_cnt <= {STOREQ_CNT_BITS{1'b0}};
         sq_last_mergeable_r <= 1'b0;
-        sq_last_addr_r <= 30'h0;
-        sq_last_data_r <= 32'h0;
-        sq_last_be_r   <= 4'h0;
         fill_requested <= 1'b0;
         fill_target_returned <= 1'b0;
-        wide_fill_line <= 128'd0;
-        wide_fill_install <= 1'b0;
         fill_direct_r <= 1'b0;
         fill_resp_valid_r <= 1'b0;
-        snoop_set_r <= {SET_BITS{1'b0}};
         snoop_valid_r <= 1'b0;
     end else begin
         ready_r <= (state == S_IDLE) && ready_when_idle;
         wr_ready_r <= (state == S_IDLE) && wr_ready_when_idle;
+        wr_ready_cpu_r <= (state == S_IDLE) && wr_ready_when_idle;
+        fill_store_ok_r <= (state == S_FILL) && fill_target_returned &&
+                           !((mem_line_resp_valid && fill_last_qword) ||
+                             (!mem_line_resp_valid && mem_resp_valid && fill_last_word32)) &&
+                           wr_room_next && !store_patch_busy;
         resp_valid_r <= 1'b0;
         fill_resp_valid_r <= 1'b0;
         snoop_valid_r <= snoop_valid;
-        if (snoop_valid)
-            snoop_set_r <= snoop_set;
 
         if (mem_valid_r && mem_ready)
             mem_valid_r <= 1'b0;
@@ -913,42 +1105,17 @@ always_ff @(posedge clk) begin
                 sq_last_mergeable_r <= 1'b0;
         end
 
-        // W-stage store buffer enqueue / same-dword coalescing + L shadow.
+        // W-stage store buffer enqueue / same-dword coalescing + L shadow (data payloads in reset-free always_ff above).
         l_valid_r    <= w_has_store;
         l_is_vga_r   <= w_is_vga_r;
         prev_w_dwr_r <= w_data_write;
-        if (w_has_store) begin
-            l_addr_dw_r <= w_addr_r[31:2];
-            l_data_r    <= w_data_r;
-            l_be_r      <= w_be_r;
-            storeq_mem[w_merge_ok ? storeq_prev : storeq_head] <=
-                w_merge_ok ? {1'b0, sq_last_addr_r, sq_last_be_r | w_be_r, merge32(sq_last_data_r, w_data_r, w_be_r)}
-                           : {w_is_vga_r, w_addr_r[31:2], w_be_r, w_data_r};
-            if (w_merge_ok) begin
-                sq_last_data_r <= merge32(sq_last_data_r, w_data_r, w_be_r);
-                sq_last_be_r   <= sq_last_be_r | w_be_r;
-            end else begin
-                storeq_head         <= storeq_next_idx(storeq_head);
-                sq_last_mergeable_r <= !w_uncache_r;
-                sq_last_addr_r      <= w_addr_r[31:2];
-                sq_last_data_r      <= w_data_r;
-                sq_last_be_r        <= w_be_r;
-            end
+        if (w_has_store && !w_merge_ok) begin
+            storeq_head         <= storeq_next_idx(storeq_head);
+            sq_last_mergeable_r <= !w_uncache_r;
         end
         storeq_count   <= storeq_count_next;
         storeq_vga_cnt <= storeq_vga_cnt_next;
 
-        // Ungated W-stage payload capture on wr_ready_r (keeps cpu_valid/TLB
-        // off 70-bit register clock enables; only 1-bit w_valid_r uses accept_wr).
-        if (wr_ready_r) begin
-            w_addr_r      <= cpu_addr;
-            w_data_r      <= cpu_din;
-            w_be_r        <= cpu_be;
-            w_uncache_r   <= request_uncacheable;
-            w_is_vga_r    <= vga_or_lfb_request;
-            w_protect_r   <= cpu_protect_write;
-            w_snoop_cfl_r <= snoop_valid_r && (snoop_set_r == cpu_set);
-        end
         w_valid_r <= accept_wr;
 
         case (state)
@@ -957,36 +1124,30 @@ always_ff @(posedge clk) begin
                     state <= S_IDLE;
                     ready_r <= ready_when_idle;
                     wr_ready_r <= wr_ready_when_idle;
+                    wr_ready_cpu_r <= wr_ready_when_idle;
                 end else begin
                     init_set <= init_set + 1'b1;
                 end
             end
 
             S_IDLE: begin
-                // Wide read-request captures run on every ready cycle with no
-                // cpu_valid/TLB gating; S_LOOKUP is entered on accept_rd alone.
-                if (ready_r) begin
-                    req_addr_r <= cpu_addr;
-                    req_be_r <= cpu_be;
-                    req_uncacheable_r <= request_uncacheable;
-                end
                 if (accept_rd) begin
                     ready_r <= 1'b0;
                     wr_ready_r <= 1'b0;
+                    wr_ready_cpu_r <= 1'b0;
                     req_valid_r <= 1'b1;
                     state <= S_LOOKUP;
                 end else if (vipt_fill_start_now) begin
                     ready_r <= 1'b0;
                     wr_ready_r <= 1'b0;
-                    req_addr_r <= vipt_resolve_phys_addr;
+                    wr_ready_cpu_r <= 1'b0;
                     fill_way <= plru_victim(rd_plru_r);
                     fill_plru_r <= rd_plru_r;
                     fill_count <= LINE_WRAP
-                        ? vipt_resolve_phys_addr[LINE_OFFSET_BITS-1:BYTE_OFFSET_BITS]
+                        ? {vipt_resolve_phys_addr[LINE_OFFSET_BITS-1:BYTE_OFFSET_BITS+1], 1'b0}
                         : {WORD_OFFSET_BITS{1'b0}};
                     fill_requested <= 1'b0;
                     fill_target_returned <= 1'b0;
-                    wide_fill_install <= 1'b0;
                     fill_direct_r <= 1'b1;
                     state <= S_FILL;
                 end
@@ -1003,17 +1164,18 @@ always_ff @(posedge clk) begin
                     // Same-cycle M10K read/write collision on data_way0..3 (no_rw_check):
                     // hold S_LOOKUP 1 cycle while lookup_reread refreshes rd_data*_r cleanly.
                 end else if (lookup_hit) begin
+                    resp_valid_r <= 1'b1;
                     req_valid_r <= 1'b0;
                     state <= S_IDLE;
                     ready_r <= ready_when_idle;
                     wr_ready_r <= wr_ready_when_idle;
+                    wr_ready_cpu_r <= wr_ready_when_idle;
                 end else if (storeq_empty) begin
                     req_valid_r <= 1'b0;
                     fill_way <= plru_victim(rd_plru_r);
                     fill_plru_r <= rd_plru_r;
-                    fill_count <= LINE_WRAP ? req_word_r : {WORD_OFFSET_BITS{1'b0}};
+                    fill_count <= LINE_WRAP ? {req_word_r[WORD_OFFSET_BITS-1:1], 1'b0} : {WORD_OFFSET_BITS{1'b0}};
                     fill_target_returned <= 1'b0;
-                    wide_fill_install <= 1'b0;
                     fill_direct_r <= 1'b0;
                     if (!mem_valid_r && !mem_busy) begin
                         mem_valid_r <= 1'b1;
@@ -1031,26 +1193,25 @@ always_ff @(posedge clk) begin
                     fill_requested <= 1'b1;
                 end
 
-                if (wide_fill_install) begin
-                    if (fill_last_word) begin
-                        wide_fill_install <= 1'b0;
+                if (mem_line_resp_valid) begin
+                    if ((fill_qword == fill_target_qword) && !fill_target_returned) begin
+                        if (fill_direct_r)
+                            fill_resp_valid_r <= 1'b1;
+                        else
+                            resp_valid_r <= 1'b1;
+                        fill_target_returned <= 1'b1;
+                    end
+                    if (fill_last_qword) begin
+                        fill_target_returned <= 1'b0;
                         state <= S_IDLE;
                         ready_r <= ready_when_idle;
                         wr_ready_r <= wr_ready_when_idle;
+                        wr_ready_cpu_r <= wr_ready_when_idle;
+                    end else begin
+                        fill_count <= {fill_qword + 1'b1, 1'b0};
                     end
-                    fill_count <= fill_count + 1'b1;
-                end else if (mem_line_resp_valid) begin
-                    wide_fill_line <= mem_line_dout;
-                    wide_fill_install <= 1'b1;
-                    dout_r <= wide_target_word_data;
-                    if (fill_direct_r)
-                        fill_resp_valid_r <= 1'b1;
-                    else
-                        resp_valid_r <= 1'b1;
-                    fill_target_returned <= 1'b1;
                 end else if (mem_resp_valid) begin
                     if (fill_count == fill_target_word && !fill_target_returned) begin
-                        dout_r <= fill_word_data;
                         if (fill_direct_r)
                             fill_resp_valid_r <= 1'b1;
                         else
@@ -1058,13 +1219,15 @@ always_ff @(posedge clk) begin
                         fill_target_returned <= 1'b1;
                     end
 
-                    if (fill_last_word) begin
+                    if (fill_last_word32) begin
                         // Do NOT restore the other ways' valid bits from the
                         // fill-START snapshot -- a snoop invalidation landing
                         // DURING this fill must survive (same bug as l1_icache).
+                        fill_target_returned <= 1'b0;
                         state <= S_IDLE;
                         ready_r <= ready_when_idle;
                         wr_ready_r <= wr_ready_when_idle;
+                        wr_ready_cpu_r <= wr_ready_when_idle;
                     end
                     fill_count <= fill_count + 1'b1;
                 end
@@ -1072,11 +1235,11 @@ always_ff @(posedge clk) begin
 
             S_BYPASS_WAIT: begin
                 if (mem_resp_valid) begin
-                    dout_r <= bypass_forward_data;
                     resp_valid_r <= 1'b1;
                     state <= S_IDLE;
                     ready_r <= ready_when_idle;
                     wr_ready_r <= wr_ready_when_idle;
+                    wr_ready_cpu_r <= wr_ready_when_idle;
                 end
             end
 

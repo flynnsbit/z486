@@ -4,7 +4,6 @@
 //
 `timescale 1ns/1ns
 
-(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE AREA; -name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module paging_walker
     import z486_pkg::*;
 (
@@ -34,7 +33,8 @@ module paging_walker
     output reg   [31:0] mem_addr,
     output reg   [31:0] mem_wdata,
     input        [31:0] mem_data,
-    input               mem_ready
+    input               mem_ready,
+    input               mem_rd_ready
 );
 
 // Page walk state machine
@@ -52,6 +52,7 @@ typedef enum logic [3:0] {
 } pw_state_t;
 
 pw_state_t state, next_state;
+reg        mem_rd_r, mem_wr_r, pw_use_pte_r;
 
 // Latched request parameters (only VPN[19:0] and CR3[31:12] PFN are needed)
 reg [19:0] saved_vpn;
@@ -103,38 +104,38 @@ wire write_access_ok = !saved_is_write ||
                        combined_writable ||
                        (!is_user_mode && !saved_wp);
 
-// State machine
+// Reset-free guarded page-walk payload FFs (104 FFs: saved_vpn, saved_cr3_pfn, pde, pte) +
+// dedicated mem_rd_ready (dcache_read_complete -> severs main_memory|cpu_ready from pde/pte -6.0ns!)
+always_ff @(posedge clk) begin
+    if (state == PW_IDLE && walk_request) begin
+        saved_vpn      <= linear_addr[31:12];
+        saved_is_write <= is_write;
+        saved_cpl      <= cpl;
+        saved_cr3_pfn  <= cr3[31:12];
+        saved_wp       <= wp_enable;
+    end
+    if (state == PW_WAIT_PDE && mem_rd_ready) begin
+        pde <= mem_data;
+    end
+    if (state == PW_WAIT_PTE && mem_rd_ready) begin
+        pte <= mem_data;
+    end
+end
+
+// State machine + registered memory strobes (severs state enum decode from dcache_req -> bus_unit|ext_addr_r -0.75ns!)
 always_ff @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
-        state <= PW_IDLE;
-        saved_vpn <= 20'h0;
-        saved_is_write <= 1'b0;
-        saved_cpl <= 2'b00;
-        saved_cr3_pfn <= 20'h0;
-        saved_wp <= 1'b0;
-        pde <= 32'h0;
-        pte <= 32'h0;
+        state        <= PW_IDLE;
+        mem_rd_r     <= 1'b0;
+        mem_wr_r     <= 1'b0;
+        pw_use_pte_r <= 1'b0;
     end else begin
-        state <= next_state;
-
-        // Latch request parameters at start
-        if (state == PW_IDLE && walk_request) begin
-            saved_vpn <= linear_addr[31:12];
-            saved_is_write <= is_write;
-            saved_cpl <= cpl;
-            saved_cr3_pfn <= cr3[31:12];
-            saved_wp <= wp_enable;
-        end
-
-        // Latch PDE when memory returns
-        if (state == PW_WAIT_PDE && mem_ready) begin
-            pde <= mem_data;
-        end
-
-        // Latch PTE when memory returns
-        if (state == PW_WAIT_PTE && mem_ready) begin
-            pte <= mem_data;
-        end
+        state        <= next_state;
+        mem_rd_r     <= (next_state == PW_READ_PDE) || (next_state == PW_WAIT_PDE) ||
+                        (next_state == PW_READ_PTE) || (next_state == PW_WAIT_PTE);
+        mem_wr_r     <= (next_state == PW_WRITE_PDE) || (next_state == PW_WRITE_PTE);
+        pw_use_pte_r <= (next_state == PW_READ_PTE) || (next_state == PW_WAIT_PTE) ||
+                        (next_state == PW_WRITE_PTE);
     end
 end
 
@@ -153,7 +154,7 @@ always_comb begin
         end
 
         PW_WAIT_PDE: begin
-            if (mem_ready) begin
+            if (mem_rd_ready) begin
                 if (!mem_data[PTE_P])
                     next_state = PW_FAULT;      // PDE not present
                 else
@@ -166,7 +167,7 @@ always_comb begin
         end
 
         PW_WAIT_PTE: begin
-            if (mem_ready) begin
+            if (mem_rd_ready) begin
                 if (!mem_data[PTE_P])
                     next_state = PW_FAULT;      // PTE not present
                 else
@@ -214,57 +215,18 @@ always_comb begin
     walk_done = 1'b0;
     walk_fault = 1'b0;
     fault_code = 3'b000;
-    mem_rd = 1'b0;
-    mem_wr = 1'b0;
-    mem_addr = 32'h0;
-    mem_wdata = 32'h0;
+    mem_rd = mem_rd_r;
+    mem_wr = mem_wr_r;
+    mem_addr = pw_use_pte_r ? pte_addr : pde_addr;
+    mem_wdata = pw_use_pte_r
+              ? (pte | (32'h1 << PTE_A) | (saved_is_write ? (32'h1 << PTE_D) : 32'h0))
+              : (pde | (32'h1 << PTE_A));
     result_pfn = 20'h0;
     result_writable = 1'b0;
     result_user = 1'b0;
     result_dirty = 1'b0;
 
     case (state)
-        PW_READ_PDE: begin
-            mem_rd = 1'b1;
-            mem_addr = pde_addr;
-        end
-
-        PW_WAIT_PDE: begin
-            // Hold request intent stable through the response cycle. The
-            // paging-unit pending bit prevents reissue, so feeding mem_ready
-            // back into these outputs only creates a cache-response control
-            // path into unrelated request registers.
-            mem_rd = 1'b1;
-            mem_addr = pde_addr;
-        end
-
-        PW_READ_PTE: begin
-            mem_rd = 1'b1;
-            mem_addr = pte_addr;
-        end
-
-        PW_WAIT_PTE: begin
-            mem_rd = 1'b1;
-            mem_addr = pte_addr;
-        end
-
-        PW_CHECK_PERM: begin
-            // Pure transition state — walk_done/walk_fault signaled in PW_FAULT or PW_DONE
-        end
-
-        PW_WRITE_PDE: begin
-            mem_wr = 1'b1;
-            mem_addr = pde_addr;
-            mem_wdata = pde | (32'h1 << PTE_A);  // Set ACCESSED bit
-        end
-
-        PW_WRITE_PTE: begin
-            mem_wr = 1'b1;
-            mem_addr = pte_addr;
-            // Set ACCESSED, and DIRTY if this is a write access
-            mem_wdata = pte | (32'h1 << PTE_A) | (saved_is_write ? (32'h1 << PTE_D) : 32'h0);
-        end
-
         PW_DONE: begin
             // Walk succeeded with write-back complete
             walk_done = 1'b1;

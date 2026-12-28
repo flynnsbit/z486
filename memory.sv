@@ -47,6 +47,7 @@ module memory #(
     input      [31:0]  fast_store_wdata,
     output             fast_store_accepted,
     output             dcache_wr_ready,      // the L1 takes a direct store this cycle (registered)
+    output             dcache_fill_store_ok, // S_FILL after CWF return with storeq room
     output             dcache_stores_drained,
 
     // Non-owning hardwired-load preread. A miss is retried through the demand
@@ -58,9 +59,20 @@ module memory #(
     output             dcache_vipt_probe_direct_accepted,
     input              dcache_vipt_resolve_valid,
     input      [31:0]  dcache_vipt_resolve_phys_addr_raw,
-    input       [2:0]  dcache_vipt_resolve_bytes,
+    input       [3:0]  dcache_vipt_resolve_be,
     output             dcache_vipt_resolve_hit,
+    output             dcache_vipt_resolve_retry,
     output     [31:0]  dcache_vipt_resolve_data,
+    output     [31:0]  dcache_vipt_resolve_data_hi,
+    output     [31:0]  dcache_vipt_resolve_d01,
+    output     [31:0]  dcache_vipt_resolve_d23,
+    output             dcache_vipt_resolve_stlf_hit,
+    output     [31:0]  dcache_vipt_resolve_stlf_data,
+    input              dcache_e_vipt_valid,
+    input      [31:0]  dcache_e_vipt_phys_addr_raw,
+    input       [3:0]  dcache_e_vipt_be,
+    output             dcache_e_vipt_hit,
+    output             dcache_e_vipt_retry,
     input              dcache_vipt_resolve_fill,
     output             dcache_vipt_fill_start,
     output             dcache_vipt_fill_resp_valid,
@@ -90,6 +102,7 @@ module memory #(
     output      [7:0]  burstcount,
     output             line_read,             // Request is one complete cache line
     input      [31:0]  din,
+    input      [31:0]  mem_din,
     input      [127:0] line_din,
     output     [31:0]  dout,
     output             valid,                // External request is present
@@ -104,7 +117,9 @@ module memory #(
 wire [31:0] dcache_cpu_dout;
 wire dcache_cpu_ready;
 wire dcache_cpu_wr_ready;
-assign dcache_wr_ready = dcache_cpu_wr_ready;
+wire dcache_cpu_fill_store_ok;
+assign dcache_wr_ready      = dcache_cpu_wr_ready;
+assign dcache_fill_store_ok = dcache_cpu_fill_store_ok;
 wire dcache_cpu_resp_valid;
 wire [31:0] dcache_mem_addr;
 wire [3:0] dcache_mem_be;
@@ -167,9 +182,20 @@ cache_unit #(.PROTECT_UMA_ROM(PROTECT_UMA_ROM), .ENABLE_SHARED_MAILBOX(ENABLE_SH
     .dcache_vipt_probe_direct_accepted(dcache_vipt_probe_direct_accepted),
     .dcache_vipt_resolve_valid(dcache_vipt_resolve_valid),
     .dcache_vipt_resolve_phys_addr_raw(dcache_vipt_resolve_phys_addr_raw),
-    .dcache_vipt_resolve_bytes(dcache_vipt_resolve_bytes),
+    .dcache_vipt_resolve_be(dcache_vipt_resolve_be),
     .dcache_vipt_resolve_hit(dcache_vipt_resolve_hit),
+    .dcache_vipt_resolve_retry(dcache_vipt_resolve_retry),
     .dcache_vipt_resolve_data(dcache_vipt_resolve_data),
+    .dcache_vipt_resolve_data_hi(dcache_vipt_resolve_data_hi),
+    .dcache_vipt_resolve_d01(dcache_vipt_resolve_d01),
+    .dcache_vipt_resolve_d23(dcache_vipt_resolve_d23),
+    .dcache_vipt_resolve_stlf_hit(dcache_vipt_resolve_stlf_hit),
+    .dcache_vipt_resolve_stlf_data(dcache_vipt_resolve_stlf_data),
+    .dcache_e_vipt_valid(dcache_e_vipt_valid),
+    .dcache_e_vipt_phys_addr_raw(dcache_e_vipt_phys_addr_raw),
+    .dcache_e_vipt_be(dcache_e_vipt_be),
+    .dcache_e_vipt_hit(dcache_e_vipt_hit),
+    .dcache_e_vipt_retry(dcache_e_vipt_retry),
     .dcache_vipt_resolve_fill(dcache_vipt_resolve_fill),
     .dcache_vipt_fill_start(dcache_vipt_fill_start),
     .dcache_vipt_fill_resp_valid(dcache_vipt_fill_resp_valid),
@@ -187,6 +213,7 @@ cache_unit #(.PROTECT_UMA_ROM(PROTECT_UMA_ROM), .ENABLE_SHARED_MAILBOX(ENABLE_SH
     .dcache_req_phys_addr(dcache_req_phys_addr),
     .dcache_cpu_ready(dcache_cpu_ready),
     .dcache_cpu_wr_ready(dcache_cpu_wr_ready),
+    .dcache_cpu_fill_store_ok(dcache_cpu_fill_store_ok),
     .dcache_cpu_resp_valid(dcache_cpu_resp_valid),
     .dcache_cpu_dout(dcache_cpu_dout),
     .dcache_stores_drained(cache_stores_drained),
@@ -213,6 +240,7 @@ cache_unit #(.PROTECT_UMA_ROM(PROTECT_UMA_ROM), .ENABLE_SHARED_MAILBOX(ENABLE_SH
     .dcache_read_pending(dcache_read_pending),
     .icache_read_pending(icache_read_pending),
     .din(din),
+    .mem_din(mem_din),
     .line_din(line_din),
     // External coherence (snoop invalidation)
     .snoop_addr(snoop_addr),

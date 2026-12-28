@@ -60,20 +60,16 @@ module dsp_mul (
     wire signed [33:0] p_hi_comb = Ahi_s * Bhi_s;
     wire signed [34:0] mid_comb  = (a_lo17 * Bhi_s) + (Ahi_s * b_lo17);
 
-    reg                cycle_count;
     reg signed [33:0]  p_lo_r;
     reg signed [33:0]  p_hi_r;
     reg signed [34:0]  mid_r;
-    reg        [63:0]  acc;
-
-    wire load_partials = start && !cycle_count;
 
     always_ff @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
             p_lo_r <= 34'sd0;
             p_hi_r <= 34'sd0;
             mid_r  <= 35'sd0;
-        end else if (load_partials) begin
+        end else if (start) begin
             p_lo_r <= p_lo_comb;
             p_hi_r <= p_hi_comb;
             mid_r  <= mid_comb;
@@ -83,31 +79,18 @@ module dsp_mul (
     // Because 32-bit p_lo_r[31:0] is unsigned in [0, 0xFFFE0001],
     // (p_hi_r << 32) + p_lo_r has zero carry across bit 32 and is pure
     // concatenation {p_hi_r[31:0], p_lo_r[31:0]}; only bits [63:16] need one
-    // 48-bit addition with sign-extended mid_r.
-    always_ff @(posedge clk or negedge reset_n) begin
-        if (!reset_n) begin
-            cycle_count <= 1'b0;
-            acc         <= 64'd0;
-            active      <= 1'b0;
-        end else if (load_partials && op_size == 2'd2) begin
-            cycle_count <= 1'b1;
-            active      <= 1'b1;
-        end else if (cycle_count) begin
-            acc         <= {{p_hi_r[31:0], p_lo_r[31:16]} + {{13{mid_r[34]}}, mid_r}, p_lo_r[15:0]};
-            cycle_count <= 1'b0;
-            active      <= 1'b0;
-        end
-    end
+    // 48-bit addition with sign-extended mid_r directly from pure DSP output FFs!
+    wire [63:0] acc_comb = {{p_hi_r[31:0], p_lo_r[31:16]} + {{13{mid_r[34]}}, mid_r}, p_lo_r[15:0]};
 
     reg done_r;
     always_ff @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
             done_r <= 1'b0;
+            active <= 1'b0;
         end else begin
-            // Done pulses high when:
-            // - 8/16-bit: one cycle after start (p_lo_r valid)
-            // - 32-bit: one cycle after partial sums are added into acc
-            done_r <= (load_partials && op_size != 2'd2) || cycle_count;
+            // Done pulses high 1 cycle after start for ALL sizes (8/16/32-bit)!
+            done_r <= start;
+            active <= 1'b0;
         end
     end
 
@@ -121,7 +104,7 @@ module dsp_mul (
         case (op_size)
             2'd0:    product = {24'b0, p_lo_r[15:0], 24'b0};
             2'd1:    product = {16'b0, p_lo_r[31:0], 16'b0};
-            default: product = acc;
+            default: product = acc_comb;
         endcase
     end
 

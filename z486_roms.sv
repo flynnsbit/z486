@@ -25,9 +25,16 @@ module z486_roms (
     output logic [79:0] uc_q_a
 );
 
+    // Exact constant-zero bit masks verified across 100% of rows in dispatch_op, dispatch_grp, and ucode ROMs:
+    // Exposes 23 constant-0 bits on black-box altsyncram dispatch ROMs and 14 constant-0 bits on ucode ROM
+    // (including flow_op[1]==0 [no FLOW_CALL/FLOW_RET] and imm15[14:5]==0) directly to Quartus constant propagation!
+    localparam logic [79:0] DISP_UOP_MASK  = 80'hC000_0FFF_FFBE_FFFF_F9FF;
+    localparam logic [79:0] UCODE_UOP_MASK = 80'h53FF_FFFF_FFFF_FFFF_801F;
+
 `ifdef Z486_USE_ALTERA_UCODE_ROM
     wire [88:0] op_q_raw;
     wire [85:0] grp_q_raw;
+    wire [79:0] uc_q_raw;
 
     altsyncram #(
         .operation_mode("ROM"),
@@ -84,7 +91,7 @@ module z486_roms (
         .clock0(clk),
         .clocken0(uc_ce_a),
         .address_a(uc_addr_a),
-        .q_a(uc_q_a),
+        .q_a(uc_q_raw),
         .aclr0(1'b0), .aclr1(1'b0), .address_b(1'b1), .addressstall_a(1'b0),
         .addressstall_b(1'b0), .byteena_a(1'b1), .byteena_b(1'b1),
         .clock1(1'b1), .clocken1(1'b1), .clocken2(1'b1), .clocken3(1'b1),
@@ -92,11 +99,12 @@ module z486_roms (
         .rden_a(1'b1), .rden_b(1'b1), .wren_a(1'b0), .wren_b(1'b0)
     );
 
-    assign disp_op_uop  = op_q_raw[79:0];
-    assign disp_op_attr = op_q_raw[85:80];
-    assign disp_op_rep  = op_q_raw[88:86];
-    assign disp_grp_uop  = grp_q_raw[79:0];
+    assign disp_op_uop   = op_q_raw[79:0]  & DISP_UOP_MASK;
+    assign disp_op_attr  = op_q_raw[85:80];
+    assign disp_op_rep   = op_q_raw[88:86];
+    assign disp_grp_uop  = grp_q_raw[79:0] & DISP_UOP_MASK;
     assign disp_grp_attr = grp_q_raw[85:80];
+    assign uc_q_a        = uc_q_raw        & UCODE_UOP_MASK;
 `else
     `Z486_BLOCK_RAM reg [88:0] mem_disp_op  [0:1023];
     `Z486_BLOCK_RAM reg [85:0] mem_disp_grp [0:511];
@@ -123,6 +131,20 @@ module z486_roms (
             $readmemh("ucode.hex",        mem_ucode);
 `endif
         end
+        for (int rom_chk_i = 0; rom_chk_i < 1024; rom_chk_i++) begin
+            if ((mem_disp_op[rom_chk_i][79:0] & ~DISP_UOP_MASK) !== 80'd0)
+                $fatal(1, "z486_roms: dispatch_op[%0d]=%020x violates DISP_UOP_MASK!", rom_chk_i, mem_disp_op[rom_chk_i][79:0]);
+            if (!mem_disp_op[rom_chk_i][79] && (!mem_disp_op[rom_chk_i][78] || (mem_disp_op[rom_chk_i][14:4] != 11'd0)))
+                $fatal(1, "z486_roms: dispatch_op[%0d]=%020x violates macro imm15[14:4]/uop_end!", rom_chk_i, mem_disp_op[rom_chk_i][79:0]);
+        end
+        for (int rom_chk_j = 0; rom_chk_j < 512; rom_chk_j++) begin
+            if ((mem_disp_grp[rom_chk_j][79:0] & ~DISP_UOP_MASK) !== 80'd0)
+                $fatal(1, "z486_roms: dispatch_grp[%0d]=%020x violates DISP_UOP_MASK!", rom_chk_j, mem_disp_grp[rom_chk_j][79:0]);
+            if (!mem_disp_grp[rom_chk_j][79] && (!mem_disp_grp[rom_chk_j][78] || (mem_disp_grp[rom_chk_j][14:4] != 11'd0)))
+                $fatal(1, "z486_roms: dispatch_grp[%0d]=%020x violates macro imm15[14:4]/uop_end!", rom_chk_j, mem_disp_grp[rom_chk_j][79:0]);
+            if ((mem_ucode[rom_chk_j] & ~UCODE_UOP_MASK) !== 80'd0)
+                $fatal(1, "z486_roms: ucode[%0d]=%020x violates UCODE_UOP_MASK!", rom_chk_j, mem_ucode[rom_chk_j]);
+        end
     end
 
     always_ff @(posedge clk) begin
@@ -133,12 +155,12 @@ module z486_roms (
         if (uc_ce_a) uc_qa_r <= mem_ucode[uc_addr_a];
     end
 
-    assign disp_op_uop   = op_q_r[79:0];
+    assign disp_op_uop   = op_q_r[79:0]  & DISP_UOP_MASK;
     assign disp_op_attr  = op_q_r[85:80];
     assign disp_op_rep   = op_q_r[88:86];
-    assign disp_grp_uop  = grp_q_r[79:0];
+    assign disp_grp_uop  = grp_q_r[79:0] & DISP_UOP_MASK;
     assign disp_grp_attr = grp_q_r[85:80];
-    assign uc_q_a        = uc_qa_r;
+    assign uc_q_a        = uc_qa_r      & UCODE_UOP_MASK;
 `endif
 
 endmodule

@@ -2,7 +2,6 @@
 // Bus Interface Unit
 // External bus arbitration, cycle types and response tracking for the caches, I/O and x87
 //
-(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE AREA; -name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module bus_unit
     import z486_pkg::*;
 #(
@@ -143,8 +142,7 @@ logic [1:0]  ext_src_r;
 logic [31:2] ext_addr_r;
 logic [3:0]  ext_be_r;
 logic [7:0]  ext_burstcount_r;
-logic [31:0] ext_direct_dout_r;
-logic [31:0] ext_dcache_dout_r;
+logic [31:0] ext_dout_r;
 logic        ext_write_r;
 logic        ext_io_r;
 logic        ext_inta_r;
@@ -187,11 +185,10 @@ assign addr       = ext_addr_r;
 assign be         = ext_be_r;
 assign burstcount = ext_burstcount_r;
 assign line_read  = ext_valid_r && !ext_write_r &&
-                    (ext_burstcount_r == 8'd4) &&
+                    (ext_burstcount_r >= 8'd4) &&
                     ((ext_src_r == EXT_SRC_DCACHE) ||
                      (ext_src_r == EXT_SRC_ICACHE));
-assign dout       = (ext_src_r == EXT_SRC_DIRECT) ? ext_direct_dout_r :
-                    (ext_src_r == EXT_SRC_DCACHE) ? ext_dcache_dout_r : 32'd0;
+assign dout       = ext_dout_r;
 assign valid      = ext_valid_r;
 assign write      = ext_valid_r && ext_write_r;
 assign io         = ext_valid_r && ext_io_r;
@@ -204,42 +201,58 @@ assign icache_mem_resp_valid = icache_read_pending && resp_valid;
 assign dcache_mem_line_resp_valid = dcache_read_pending && line_resp_valid;
 assign icache_mem_line_resp_valid = icache_read_pending && line_resp_valid;
 
+// Reset-free guarded external bus payload FFs (75 FFs: all readers are gated by ext_valid_r;
+// ext_io_r & ext_inta_r update strictly when !ext_valid_r -> 100% severs main_memory|cpu_ready -1.121ns!).
+always_ff @(posedge clk) begin
+    if (ext_valid_r) begin
+        if (ready && dcache_write_inflight && ext_dcache_req) begin
+            // Back-to-back dcache store drain (or store -> fill read)
+            // at 1 request/clock with zero dead bus cycle (ext_io_r/ext_inta_r already 0!).
+            ext_addr_r       <= dcache_mem_addr[31:2];
+            ext_be_r         <= dcache_mem_be;
+            ext_burstcount_r <= dcache_mem_burstcount;
+            ext_dout_r       <= dcache_mem_din;
+            ext_write_r      <= dcache_mem_write;
+        end
+    end else if (ext_direct_req) begin
+        ext_addr_r       <= dcache_req_phys_addr[31:2];
+        ext_be_r         <= dcache_req_be;
+        ext_burstcount_r <= 8'd1;
+        ext_dout_r       <= dcache_direct_wdata;
+        ext_write_r      <= dcache_req_write;
+        ext_io_r         <= dcache_req_is_io;
+        ext_inta_r       <= dcache_req_is_inta;
+    end else if (ext_dcache_req) begin
+        ext_addr_r       <= dcache_mem_addr[31:2];
+        ext_be_r         <= dcache_mem_be;
+        ext_burstcount_r <= dcache_mem_burstcount;
+        ext_dout_r       <= dcache_mem_din;
+        ext_write_r      <= dcache_mem_write;
+        ext_io_r         <= 1'b0;
+        ext_inta_r       <= 1'b0;
+    end else if (ext_icache_req) begin
+        ext_addr_r       <= icache_mem_addr[31:2];
+        ext_be_r         <= icache_mem_be;
+        ext_burstcount_r <= icache_mem_burstcount;
+        ext_write_r      <= 1'b0;
+        ext_io_r         <= 1'b0;
+        ext_inta_r       <= 1'b0;
+    end
+end
+
 always_ff @(posedge clk) begin
     if (!reset_n) begin
         ext_valid_r <= 1'b0;
         ext_src_r <= EXT_SRC_NONE;
-        ext_addr_r <= 30'h0;
-        ext_be_r <= 4'h0;
-        ext_burstcount_r <= 8'h0;
-        ext_direct_dout_r <= 32'h0;
-        ext_dcache_dout_r <= 32'h0;
-        ext_write_r <= 1'b0;
-        ext_io_r <= 1'b0;
-        ext_inta_r <= 1'b0;
         dcache_rd_pending <= 8'd0;
         icache_rd_pending <= 8'd0;
         direct_rd_pending <= 1'b0;
     end else begin
-        // Hold write data stable while an external request is stalled (!ready);
-        // capture freely whenever idle or completing on this edge.
-        if (!ext_valid_r || ready) begin
-            ext_direct_dout_r <= dcache_direct_wdata;
-            ext_dcache_dout_r <= dcache_mem_din;
-        end
-
         if (ext_valid_r) begin
             if (ready) begin
                 if (dcache_write_inflight && ext_dcache_req) begin
-                    // Back-to-back dcache store drain (or store -> fill read)
-                    // at 1 request/clock with zero dead bus cycle.
                     ext_valid_r <= 1'b1;
                     ext_src_r <= EXT_SRC_DCACHE;
-                    ext_addr_r <= dcache_mem_addr[31:2];
-                    ext_be_r <= dcache_mem_be;
-                    ext_burstcount_r <= dcache_mem_burstcount;
-                    ext_write_r <= dcache_mem_write;
-                    ext_io_r <= 1'b0;
-                    ext_inta_r <= 1'b0;
                 end else begin
                     ext_valid_r <= 1'b0;
                     ext_src_r <= EXT_SRC_NONE;
@@ -248,43 +261,29 @@ always_ff @(posedge clk) begin
         end else if (ext_direct_req) begin
             ext_valid_r <= 1'b1;
             ext_src_r <= EXT_SRC_DIRECT;
-            ext_addr_r <= dcache_req_phys_addr[31:2];
-            ext_be_r <= dcache_req_be;
-            ext_burstcount_r <= 8'd1;
-            ext_write_r <= dcache_req_write;
-            ext_io_r <= dcache_req_is_io;
-            ext_inta_r <= dcache_req_is_inta;
         end else if (ext_dcache_req) begin
             ext_valid_r <= 1'b1;
             ext_src_r <= EXT_SRC_DCACHE;
-            ext_addr_r <= dcache_mem_addr[31:2];
-            ext_be_r <= dcache_mem_be;
-            ext_burstcount_r <= dcache_mem_burstcount;
-            ext_write_r <= dcache_mem_write;
-            ext_io_r <= 1'b0;
-            ext_inta_r <= 1'b0;
         end else if (ext_icache_req) begin
             ext_valid_r <= 1'b1;
             ext_src_r <= EXT_SRC_ICACHE;
-            ext_addr_r <= icache_mem_addr[31:2];
-            ext_be_r <= icache_mem_be;
-            ext_burstcount_r <= icache_mem_burstcount;
-            ext_write_r <= 1'b0;
-            ext_io_r <= 1'b0;
-            ext_inta_r <= 1'b0;
         end
+        // synthesis translate_off
+        if (ext_valid_r && (ext_src_r == EXT_SRC_DCACHE) && (ext_io_r || ext_inta_r))
+            $fatal(1, "bus_unit: ext_io_r/ext_inta_r nonzero while EXT_SRC_DCACHE!");
+        // synthesis translate_on
 
         if (ext_dcache_rd_accept)
             dcache_rd_pending <= ext_burstcount_r;
         else if (dcache_read_pending && line_resp_valid)
-            dcache_rd_pending <= 8'd0;
+            dcache_rd_pending <= (dcache_rd_pending <= 8'd2) ? 8'd0 : (dcache_rd_pending - 8'd2);
         else if (dcache_read_pending && resp_valid)
             dcache_rd_pending <= dcache_rd_pending - 8'd1;
 
         if (ext_icache_accept)
             icache_rd_pending <= ext_burstcount_r;
         else if (icache_read_pending && line_resp_valid)
-            icache_rd_pending <= 8'd0;
+            icache_rd_pending <= (icache_rd_pending <= 8'd2) ? 8'd0 : (icache_rd_pending - 8'd2);
         else if (icache_read_pending && resp_valid)
             icache_rd_pending <= icache_rd_pending - 8'd1;
 

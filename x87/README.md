@@ -1,9 +1,10 @@
 # x87
 
-This directory contains the microcode-driven x87 implementation used by z486.
-The older operation-specific implementation has been retired; selected blocks
-remain under `tests/x87_reference` only as differential-test references.
+This directory contains the compact single-ALU microcoded x87 FPU (`x87_fpu.sv`
+and `x87_fpu_pkg.sv`) used by z486, with an 8-entry async command queue and
+single-ALU Radix-4 SRT `FDIV`.
 
-`build_x87_microcode.py` is the control-store source of truth. It emits the
-MIF used by Quartus, the SVH used by simulation, symbolic entry addresses, and
-a review listing. Do not hand-edit those generated files.
+`gen_x87_ucode.py` (with `x87_ucode_defs.py`) is the control-store source of
+truth. Running `python3 gen_x87_ucode.py` regenerates `x87_fpu_ucode.{hex,mif}`,
+`x87_fpu_disp.{hex,mif}`, `x87_fpu_kon.{hex,mif}`, and `x87_fpu_kon_init.svh`.
+Do not hand-edit those generated files.

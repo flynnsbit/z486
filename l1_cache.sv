@@ -617,7 +617,7 @@ wire [19:0] vipt_l_pfn_xor = l_addr_dw_r[29:10] ^ vipt_resolve_phys_addr[31:12];
 wire vipt_fwd_alias   = (vipt_w_full && vipt_w_pfn_neq_k) ||
                         (vipt_l_full && vipt_l_pfn_neq_k);
 (* keep *) wire vipt_non_dev_k = (vipt_resolve_phys_addr[31:17] != 15'h5) &&
-                                 (vipt_resolve_phys_addr[31:22] != 10'h03E);
+                                 (~|vipt_resolve_phys_addr[31:27]);
 wire [31:0] vipt_stlf_raw = vipt_w_off_match ? w_data_r : l_data_r;
 (* keep *) wire [31:0] vipt_stlf_data_k = vipt_stlf_raw >> {vipt_resolve_phys_addr[1:0], 3'b000};
 wire [BRAM_ADDR_BITS-1:0] vipt_dw0_bram = vipt_resolve_phys_addr[LINE_OFFSET_BITS+EFF_SET_BITS-1:BYTE_OFFSET_BITS];
@@ -642,7 +642,7 @@ wire e_vipt_tag_hit1 = !fill_probe_way_mask_r[1] && rd_valid1_r && (rd_tag1_r ==
 wire e_vipt_tag_hit2 = !fill_probe_way_mask_r[2] && rd_valid2_r && (rd_tag2_r == e_vipt_tag);
 wire e_vipt_tag_hit3 = !fill_probe_way_mask_r[3] && rd_valid3_r && (rd_tag3_r == e_vipt_tag);
 wire e_vipt_shared   = ENABLE_SHARED_MAILBOX && (e_vipt_phys_addr[31:13] == 19'h67);
-wire e_vipt_non_dev  = (e_vipt_phys_addr[31:17] != 15'h5) && (e_vipt_phys_addr[31:22] != 10'h03E);
+wire e_vipt_non_dev  = (e_vipt_phys_addr[31:17] != 15'h5) && (~|e_vipt_phys_addr[31:27]);
 wire e_vipt_is_xdw   = (e_vipt_be == 4'h0);
 wire e_vipt_wl_haz   = (w_valid_r && !w_protect_r && !w_is_vga_r &&
                         (e_vipt_is_xdw || (w_addr_r[11:2] == e_vipt_phys_addr[11:2]))) ||

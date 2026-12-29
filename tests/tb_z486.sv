@@ -61,6 +61,7 @@ module tb_z486 #(
         .cache_off_req     (1'b0),
         .x87_off_req       (1'b0),
         .single_step       (stop_after_first),
+        .pause_req         (1'b0),
         .dbg_CS            (),
         .dbg_EIP           (),
         .dbg_CS_base       (),

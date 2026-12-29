@@ -195,8 +195,8 @@ wire [31:0] dcache_cpu_addr = normal_cache_req ? dcache_req_phys_addr
                                                : fast_store_phys_addr;
 // Compute VGA/LFB, shared-mailbox, and UMA-ROM aperture checks in parallel BEFORE muxing by normal_cache_req
 // (bypasses 71-fanout 2.77ns normal_cache_req mux + 4 LUT levels off mmu_inst|akind_r -> l1_cache|w_uncache_r -0.661ns!)
-wire norm_is_vga_lfb = (dcache_req_phys_addr[31:17] == 15'h5) || (dcache_req_phys_addr[31:22] == 10'h03E);
-wire fast_is_vga_lfb = (fast_store_phys_addr[31:17] == 15'h5) || (fast_store_phys_addr[31:22] == 10'h03E);
+wire norm_is_vga_lfb = (dcache_req_phys_addr[31:17] == 15'h5) || (|dcache_req_phys_addr[31:27]);
+wire fast_is_vga_lfb = (fast_store_phys_addr[31:17] == 15'h5) || (|fast_store_phys_addr[31:27]);
 wire norm_is_shared  = ENABLE_SHARED_MAILBOX && (dcache_req_phys_addr[31:13] == 19'h67);
 wire fast_is_shared  = ENABLE_SHARED_MAILBOX && (fast_store_phys_addr[31:13] == 19'h67);
 wire norm_is_uma_rom = PROTECT_UMA_ROM && (dcache_req_phys_addr[31:18] == 14'h0003);
